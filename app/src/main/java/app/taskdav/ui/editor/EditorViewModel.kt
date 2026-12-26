@@ -5,10 +5,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.taskdav.R
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.caldav.IcalMapper
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
+import app.taskdav.TaskDavApp
 import app.taskdav.domain.TaskEditorState
+import app.taskdav.domain.forTasks
 import app.taskdav.domain.TaskRepository
 import app.taskdav.sync.CalDavSyncWorker
 import app.taskdav.ui.common.joinCategories
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -71,7 +75,7 @@ class EditorViewModel(
 
     private suspend fun load() {
         val all = repository.getCollections()
-        val cols = all.filter { it.enabled && it.supportsVtodo }
+        val cols = all.forTasks()
         if (taskId != null) {
             val task = repository.getTask(taskId)
             if (task == null) {
@@ -97,13 +101,18 @@ class EditorViewModel(
                         linkedEventUid = linked?.uid ?: task.linkedEventUid,
                         linkedEvent = linked,
                         isCategory = task.isCategory,
+                        reminderMinutes = task.reminderMinutes,
+                        reminderSound = task.reminderSound,
+                        rrule = task.rrule,
                     ),
                     eventCollectionId = defaultEventCollectionId(all, task.collectionId),
                     ready = true,
                 )
             }
         } else {
+            val defaultHref = (app as TaskDavApp).appearanceStore.defaultTaskListHref.first()
             val collectionId = presetCollectionId
+                ?: cols.firstOrNull { it.href == defaultHref }?.id
                 ?: cols.firstOrNull()?.id
                 ?: all.firstOrNull()?.id
                 ?: 0L
@@ -138,6 +147,9 @@ class EditorViewModel(
     fun updateParent(uid: String?) = updateEditor { it.copy(parentUid = uid) }
     fun updatePriority(p: Int) = updateEditor { it.copy(priority = p) }
     fun updateDue(millis: Long?) = updateEditor { it.copy(dueMillis = millis) }
+    fun updateReminder(minutes: Int?, sound: Boolean) =
+        updateEditor { it.copy(reminderMinutes = minutes, reminderSound = sound) }
+    fun updateRrule(rrule: String?) = updateEditor { it.copy(rrule = rrule) }
     fun updateCategories(categories: String?) = updateEditor { it.copy(categories = categories) }
 
     fun setIsCategory(isCategory: Boolean) {
@@ -250,7 +262,7 @@ class EditorViewModel(
                 }
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message) }
+                _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
             }
         }
     }
@@ -284,7 +296,7 @@ class EditorViewModel(
                 }
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message) }
+                _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
             }
         }
     }
@@ -313,7 +325,7 @@ class EditorViewModel(
                 }
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _ui.update { it.copy(saving = false, error = e.message) }
+                _ui.update { it.copy(saving = false, error = FriendlyErrors.exception(e)) }
             }
         }
     }

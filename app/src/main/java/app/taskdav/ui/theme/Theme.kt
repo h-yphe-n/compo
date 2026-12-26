@@ -15,6 +15,7 @@ import app.taskdav.TaskDavApp
 import app.taskdav.data.AppearanceStore
 import app.taskdav.data.DateOrderPreference
 import app.taskdav.data.FontPreference
+import app.taskdav.data.ThemeModePreference
 import app.taskdav.ui.common.DateFormats
 import app.taskdav.ui.common.LocalDateOrder
 
@@ -43,10 +44,31 @@ fun TaskDavTheme(content: @Composable () -> Unit) {
     SideEffect {
         DateFormats.setOrderPreference(dateOrder)
     }
-    val dark = isSystemInDarkTheme()
+    val themeModeId by if (app?.appearanceStore != null) {
+        app.appearanceStore.themeMode.collectAsState(initial = ThemeModePreference.SYSTEM.id)
+    } else {
+        remember { mutableStateOf(ThemeModePreference.SYSTEM.id) }
+    }
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (ThemeModePreference.fromId(themeModeId)) {
+        ThemeModePreference.LIGHT -> false
+        ThemeModePreference.DARK -> true
+        ThemeModePreference.SYSTEM -> systemDark
+    }
+    // Keep status / navigation bar icons readable when the app theme differs from the system theme
+    val view = androidx.compose.ui.platform.LocalView.current
+    SideEffect {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            val controller = androidx.core.view.WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
+    }
     val (light, darkScheme) = remember(seedArgb) {
         schemesFromSeed(Color(seedArgb))
     }
+    SideEffect { TypeColors.update(Color(seedArgb), dark) }
     val typography = remember(fontId) {
         taskDavTypography(useSystemFont = FontPreference.fromId(fontId) == FontPreference.SYSTEM)
     }

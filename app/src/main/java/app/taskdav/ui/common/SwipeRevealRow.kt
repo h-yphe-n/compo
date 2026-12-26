@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +39,14 @@ import kotlin.math.roundToInt
 
 private val ActionSlotWidth = 64.dp
 
+/** Optional swipe-to-the-right action (e.g. "done"): fires once the row is pulled far enough, then springs back. */
+class SwipeStartAction(
+    val icon: ImageVector,
+    val containerColor: Color,
+    val contentColor: Color,
+    val onTrigger: () -> Unit,
+)
+
 /**
  * Swipe the foreground content left to reveal [actions] on the trailing edge.
  * Prefer [SwipeRevealAction] for edge-to-edge full-height action cells.
@@ -50,13 +59,17 @@ fun SwipeRevealRow(
     modifier: Modifier = Modifier,
     contentColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     cornerRadius: Dp = 16.dp,
+    startAction: SwipeStartAction? = null,
     actions: @Composable RowScope.(close: () -> Unit) -> Unit,
     content: @Composable (toggleReveal: () -> Unit) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val offsetX = remember { Animatable(0f) }
     var actionsWidth by remember { mutableFloatStateOf(0f) }
+    var rowWidth by remember { mutableFloatStateOf(0f) }
     val maxReveal = -actionsWidth
+    val maxStart = if (startAction != null) rowWidth * 0.55f else 0f
+    val triggerAt = rowWidth * 0.3f
 
     fun close() {
         scope.launch { offsetX.animateTo(0f, tween(180)) }
@@ -78,8 +91,25 @@ fun SwipeRevealRow(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(cornerRadius)),
+            .clip(RoundedCornerShape(cornerRadius))
+            .onSizeChanged { rowWidth = it.width.toFloat() },
     ) {
+        if (startAction != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(startAction.containerColor)
+                    .padding(start = 20.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Icon(
+                    startAction.icon,
+                    contentDescription = null,
+                    tint = startAction.contentColor,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
         // Match content height first, then pin actions to the trailing edge.
         Box(modifier = Modifier.matchParentSize()) {
             Row(
@@ -96,12 +126,17 @@ fun SwipeRevealRow(
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                 .background(contentColor)
-                .pointerInput(actionsWidth) {
-                    if (actionsWidth <= 0f) return@pointerInput
+                .pointerInput(actionsWidth, maxStart, triggerAt) {
+                    if (actionsWidth <= 0f && maxStart <= 0f) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragEnd = {
                             scope.launch {
-                                val target = if (offsetX.value < maxReveal * 0.45f) {
+                                if (startAction != null && offsetX.value > triggerAt) {
+                                    startAction.onTrigger()
+                                    offsetX.animateTo(0f, tween(220))
+                                    return@launch
+                                }
+                                val target = if (offsetX.value < maxReveal * 0.45f && maxReveal < 0f) {
                                     maxReveal
                                 } else {
                                     0f
@@ -116,7 +151,7 @@ fun SwipeRevealRow(
                             change.consume()
                             scope.launch {
                                 offsetX.snapTo(
-                                    (offsetX.value + dragAmount).coerceIn(maxReveal, 0f),
+                                    (offsetX.value + dragAmount).coerceIn(maxReveal, maxStart),
                                 )
                             }
                         },

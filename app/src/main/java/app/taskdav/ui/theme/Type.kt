@@ -8,13 +8,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import app.taskdav.R
 
-val FrauncesFamily = FontFamily(
-    Font(R.font.fraunces_regular, FontWeight.Normal),
-    Font(R.font.fraunces_medium, FontWeight.Medium),
-    Font(R.font.fraunces_semibold, FontWeight.SemiBold),
-    Font(R.font.fraunces_bold, FontWeight.Bold),
-)
-
 val ManropeFamily = FontFamily(
     Font(R.font.manrope_regular, FontWeight.Normal),
     Font(R.font.manrope_medium, FontWeight.Medium),
@@ -26,7 +19,8 @@ val ManropeFamily = FontFamily(
 val TaskDavTypography = taskDavTypography(useSystemFont = false)
 
 fun taskDavTypography(useSystemFont: Boolean): Typography {
-    val display = if (useSystemFont) FontFamily.Default else FrauncesFamily
+    // Sans-serif only: headings use the same family as body text
+    val display = if (useSystemFont) FontFamily.Default else ManropeFamily
     val body = if (useSystemFont) FontFamily.Default else ManropeFamily
     return Typography(
         displayLarge = TextStyle(

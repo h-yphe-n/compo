@@ -1,7 +1,10 @@
 package app.taskdav.ui.tasks
 
 import androidx.compose.foundation.background
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,10 +33,14 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,12 +51,15 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import app.taskdav.ui.common.CompactHeader
 import app.taskdav.ui.common.ConfirmDeleteDialog
+import app.taskdav.ui.common.LocalHomeBackEnabled
+import app.taskdav.ui.common.SelectionBar
 import app.taskdav.ui.common.DockScrollPadding
 import app.taskdav.ui.common.ExpressiveEmptyState
 import app.taskdav.ui.common.ExpressiveExtendedFab
 import app.taskdav.ui.common.ExpressiveFilterChip
 import app.taskdav.ui.common.SwipeRevealAction
 import app.taskdav.ui.common.SwipeRevealRow
+import app.taskdav.ui.common.SwipeStartAction
 import app.taskdav.ui.common.SyncLoadingBanner
 import app.taskdav.ui.common.TagFilterIconButton
 import app.taskdav.ui.theme.TaskDavRadii
@@ -71,9 +82,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.taskdav.data.EventEntity
+import app.taskdav.domain.PostponeOption
 import app.taskdav.domain.TaskNode
 import app.taskdav.domain.TaskTreeBuilder
 import app.taskdav.ui.common.parseCategories
+import app.taskdav.ui.theme.TypeColors
 import app.taskdav.ui.theme.collectionColorOrDefault
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
@@ -99,6 +112,15 @@ fun TasksScreen(
     var displayList by remember { mutableStateOf(visibleFlat) }
     var dragging by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<TaskNode?>(null) }
+    // Multi-select: long-press a row to start, tap to add or remove rows
+    var selected by remember { mutableStateOf(setOf<Long>()) }
+    var confirmDeleteSelected by remember { mutableStateOf(false) }
+    val selecting = selected.isNotEmpty()
+    LaunchedEffect(displayList) {
+        val present = displayList.map { it.task.id }.toSet()
+        if (selected.any { it !in present }) selected = selected.filter { it in present }.toSet()
+    }
+    BackHandler(enabled = selecting && LocalHomeBackEnabled.current) { selected = emptySet() }
 
     // Key only on visibleFlat — keying on dragging reapplied stale Room data on drop.
     // Skip applying when the visible content is unchanged so Room's post-persist
@@ -113,6 +135,19 @@ fun TasksScreen(
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
         displayList = relocateTaskSubtree(displayList, from.index, to.index)
+    }
+
+    if (confirmDeleteSelected) {
+        ConfirmDeleteDialog(
+            title = stringResource(R.string.selection_delete_title),
+            body = stringResource(R.string.selection_delete_body_tasks, selected.size),
+            onConfirm = {
+                viewModel.deleteTasks(selected.toList())
+                selected = emptySet()
+                confirmDeleteSelected = false
+            },
+            onDismiss = { confirmDeleteSelected = false },
+        )
     }
 
     pendingDelete?.let { node ->
@@ -156,39 +191,65 @@ fun TasksScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CompactHeader(
-                        title = stringResource(R.string.tasks_title),
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = { viewModel.setShowCompleted(!ui.showCompleted) }) {
-                        if (ui.showCompleted) {
-                            Icon(
-                                Icons.Default.VisibilityOff,
-                                contentDescription = stringResource(R.string.tasks_cd_hide_completed),
-                            )
-                        } else {
-                            Icon(
-                                Icons.Default.Visibility,
-                                contentDescription = stringResource(R.string.tasks_cd_show_completed),
-                            )
+                if (selecting) {
+                    SelectionBar(
+                        count = selected.size,
+                        onClose = { selected = emptySet() },
+                        onSelectAll = { selected = displayList.map { it.task.id }.toSet() },
+                    ) {
+                        IconButton(
+                            onClick = {
+                                val ids = displayList
+                                    .filter {
+                                        it.task.id in selected && !it.task.isCategory &&
+                                            !TaskTreeBuilder.isCompleted(it.task)
+                                    }
+                                    .map { it.task.id }
+                                viewModel.completeTasks(ids)
+                                selected = emptySet()
+                            },
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = stringResource(R.string.selection_complete))
+                        }
+                        IconButton(onClick = { confirmDeleteSelected = true }) {
+                            Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.selection_delete))
                         }
                     }
-                    TagFilterIconButton(
-                        availableTags = ui.availableTags,
-                        selectedTag = ui.tagFilter,
-                        onSelectTag = viewModel::setTagFilter,
-                    )
-                    IconButton(
-                        onClick = viewModel::syncNow,
-                        enabled = !ui.syncing,
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.action_sync))
+                        CompactHeader(
+                            title = stringResource(R.string.tasks_title),
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { viewModel.setShowCompleted(!ui.showCompleted) }) {
+                            if (ui.showCompleted) {
+                                Icon(
+                                    Icons.Default.VisibilityOff,
+                                    contentDescription = stringResource(R.string.tasks_cd_hide_completed),
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.Visibility,
+                                    contentDescription = stringResource(R.string.tasks_cd_show_completed),
+                                )
+                            }
+                        }
+                        TagFilterIconButton(
+                            availableTags = ui.availableTags,
+                            selectedTag = ui.tagFilter,
+                            onSelectTag = viewModel::setTagFilter,
+                        )
+                        IconButton(
+                            onClick = viewModel::syncNow,
+                            enabled = !ui.syncing,
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.action_sync))
+                        }
                     }
                 }
                 if (ui.syncing) {
@@ -251,8 +312,19 @@ fun TasksScreen(
                                         onAddSubtask(node.task.uid, node.task.collectionId)
                                     },
                                     onDelete = { pendingDelete = node },
+                                    onPostpone = { viewModel.postpone(node.task.id, it) },
                                     onToggleCollapse = {
                                         viewModel.toggleCategoryCollapsed(node.task.uid)
+                                    },
+                                    selectionMode = selecting,
+                                    selected = node.task.id in selected,
+                                    onLongPress = { selected = selected + node.task.id },
+                                    onSelect = {
+                                        selected = if (node.task.id in selected) {
+                                            selected - node.task.id
+                                        } else {
+                                            selected + node.task.id
+                                        }
                                     },
                                 )
                             }
@@ -493,6 +565,38 @@ internal fun moveSiblingSubtree(
     return mutable
 }
 
+/** Swipe-rail button that opens a small menu: tomorrow / weekend / next week. */
+@Composable
+private fun PostponeAction(onPick: (PostponeOption) -> Unit, close: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier = Modifier.fillMaxHeight()) {
+        SwipeRevealAction(
+            icon = Icons.Default.Schedule,
+            contentDescription = stringResource(R.string.tasks_cd_postpone),
+            onClick = { open = true },
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false; close() }) {
+            listOf(
+                PostponeOption.TOMORROW to R.string.tasks_postpone_tomorrow,
+                PostponeOption.WEEKEND to R.string.tasks_postpone_weekend,
+                PostponeOption.NEXT_WEEK to R.string.tasks_postpone_next_week,
+            ).forEach { (option, label) ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(label)) },
+                    onClick = {
+                        open = false
+                        onPick(option)
+                        close()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TaskRow(
     node: TaskNode,
@@ -503,17 +607,31 @@ private fun TaskRow(
     onOpen: () -> Unit,
     onAddChild: () -> Unit,
     onDelete: () -> Unit,
+    onPostpone: (PostponeOption) -> Unit,
     onToggleCollapse: () -> Unit,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onLongPress: () -> Unit,
+    onSelect: () -> Unit,
 ) {
     val completed = TaskTreeBuilder.isCompleted(node.task)
     val isCategory = node.task.isCategory
-    val color = collectionColorOrDefault(node.collection?.colorArgb)
+    val color = TypeColors.task
     val context = LocalContext.current
     val dateOrder = LocalDateOrder.current
     SwipeRevealRow(
         contentColor = MaterialTheme.colorScheme.background,
         cornerRadius = 0.dp,
+        startAction = if (isCategory) null else SwipeStartAction(
+            icon = Icons.Default.Check,
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            onTrigger = onToggle,
+        ),
         actions = { close ->
+            if (!isCategory) {
+                PostponeAction(onPick = { onPostpone(it) }, close = close)
+            }
             SwipeRevealAction(
                 icon = Icons.Default.Delete,
                 contentDescription = stringResource(R.string.tasks_cd_delete),
@@ -529,7 +647,14 @@ private fun TaskRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onOpen)
+                .background(
+                    if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                    else androidx.compose.ui.graphics.Color.Transparent,
+                )
+                .combinedClickable(
+                    onClick = { if (selectionMode) onSelect() else onOpen() },
+                    onLongClick = onLongPress,
+                )
                 .padding(start = (16 + node.depth * 14).dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

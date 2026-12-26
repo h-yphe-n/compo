@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import app.taskdav.R
 import app.taskdav.TaskDavApp
 import app.taskdav.caldav.CalDavException
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.data.AccountCredentials
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.SyncBackend
@@ -106,6 +107,7 @@ class SetupViewModel(
                     baseUrl = _state.value.baseUrl.trim(),
                     username = _state.value.username.trim(),
                     password = _state.value.password,
+                    label = repository.loadAccount()?.label.orEmpty(),
                 )
                 repository.saveAccount(creds)
                 val msg = repository.discoverAndSave()
@@ -142,13 +144,18 @@ class SetupViewModel(
                 app.getString(R.string.caldav_error_network)
             e is IOException || e.cause is IOException ->
                 app.getString(R.string.caldav_error_network)
-            !caldav?.message.isNullOrBlank() ->
-                caldav!!.message!!
-            !e.message.isNullOrBlank() ->
-                e.message!!
-            else ->
-                app.getString(R.string.caldav_error_generic)
+            caldav?.httpCode != null ->
+                FriendlyErrors.http(caldav!!.httpCode!!)
+            else -> FriendlyErrors.exception(e)
         }
+    }
+
+    fun setCollectionColor(id: Long, argb: Int) {
+        viewModelScope.launch { repository.setCollectionColor(id, argb) }
+    }
+
+    fun resetCollectionColor(id: Long) {
+        viewModelScope.launch { repository.resetCollectionColor(id) }
     }
 
     fun toggleCollection(id: Long, enabled: Boolean) {

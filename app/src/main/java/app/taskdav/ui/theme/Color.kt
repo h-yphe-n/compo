@@ -3,13 +3,15 @@ package app.taskdav.ui.theme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import kotlin.math.max
 import kotlin.math.min
 
-/** Default brand seed (Forest green). */
-val DEFAULT_SEED_ARGB: Int = (0xFF shl 24) or (0x1F shl 16) or (0x6B shl 8) or 0x4A
+/** Default brand seed (compo plum/violet, matches the launcher icon). */
+val DEFAULT_SEED_ARGB: Int = (0xFF shl 24) or (0x6B shl 16) or (0x21 shl 8) or 0xA8
 
 /**
  * Builds light + dark Material color schemes from a single seed RGB.
@@ -100,12 +102,12 @@ fun schemesFromSeed(seed: Color): Pair<ColorScheme, ColorScheme> {
 fun Color.contrastingOnColor(): Color =
     if (luminance() > 0.45f) Color(0xFF161D19) else Color.White
 
-private fun tone(h: Float, s: Float, l: Float): Color =
+fun tone(h: Float, s: Float, l: Float): Color =
     hslToColor(h, s.coerceIn(0f, 1f), l.coerceIn(0f, 1f))
 
-private data class Hsl(val h: Float, val s: Float, val l: Float)
+data class Hsl(val h: Float, val s: Float, val l: Float)
 
-private fun Color.toHsl(): Hsl {
+fun Color.toHsl(): Hsl {
     val r = red
     val g = green
     val b = blue
@@ -143,3 +145,54 @@ private fun hslToColor(h: Float, s: Float, l: Float): Color {
         blue = (b1 + m).coerceIn(0f, 1f),
     )
 }
+
+
+/**
+ * Accent colours for tasks, events and notes, derived from the brand seed so they always match its palette
+ * (three evenly spaced hues around the seed's hue).
+ */
+object TypeColors {
+    var task by androidx.compose.runtime.mutableStateOf(Color(DEFAULT_SEED_ARGB))
+    var event by androidx.compose.runtime.mutableStateOf(Color(0xFFD946EF))
+    var note by androidx.compose.runtime.mutableStateOf(Color(0xFFD9A400))
+
+    fun update(seed: Color, dark: Boolean) {
+        val hsl = seed.toHsl()
+        val s = hsl.s.coerceIn(0.35f, 0.70f)
+        val l = if (dark) 0.68f else 0.40f
+        task = tone(hsl.h, s, l)
+        event = tone((hsl.h + 120f) % 360f, s, l)
+        note = tone((hsl.h + 240f) % 360f, s, l)
+    }
+
+    /** Same colours as [update] but without touching the global state (widgets). */
+    fun compute(seed: Color, dark: Boolean): Triple<Color, Color, Color> {
+        val hsl = seed.toHsl()
+        val s = hsl.s.coerceIn(0.35f, 0.70f)
+        val l = if (dark) 0.68f else 0.40f
+        return Triple(
+            tone(hsl.h, s, l),
+            tone((hsl.h + 120f) % 360f, s, l),
+            tone((hsl.h + 240f) % 360f, s, l),
+        )
+    }
+}
+
+fun hexOf(argb: Int): String = "#%02X%02X%02X".format((argb shr 16) and 0xFF, (argb shr 8) and 0xFF, argb and 0xFF)
+
+/** Parses "#RRGGBB", "RRGGBB", "#RGB" (also with 0x prefix); returns null if invalid. */
+fun parseHexColor(input: String): Int? {
+    var t = input.trim().removePrefix("#").removePrefix("0x").removePrefix("0X")
+    if (t.length == 3) t = t.map { "$it$it" }.joinToString("")
+    if (t.length != 6 || !t.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) return null
+    return (0xFF shl 24) or t.toInt(16)
+}
+
+fun hsvOf(argb: Int): FloatArray {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(argb, hsv)
+    return hsv
+}
+
+fun argbFromHsv(h: Float, s: Float, v: Float): Int =
+    android.graphics.Color.HSVToColor(floatArrayOf(h.coerceIn(0f, 360f), s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))

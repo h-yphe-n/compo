@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.taskdav.caldav.IcalMapper
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.data.CategoryCollapseStore
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
+import app.taskdav.domain.PostponeOption
 import app.taskdav.domain.TaskNode
 import app.taskdav.domain.TaskRepository
 import app.taskdav.sync.CalDavSyncWorker
@@ -105,7 +107,7 @@ class TasksViewModel(
                 _ui.update {
                     it.copy(
                         syncing = false,
-                        error = e.message,
+                        error = FriendlyErrors.exception(e),
                         syncMessage = repository.lastSyncMessage(),
                     )
                 }
@@ -125,9 +127,34 @@ class TasksViewModel(
         }
     }
 
+    fun postpone(taskId: Long, option: PostponeOption) {
+        viewModelScope.launch {
+            repository.postponeTask(taskId, option)
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
     fun deleteTask(taskId: Long) {
         viewModelScope.launch {
             repository.deleteTask(taskId)
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    /** Completes every still-open task of [ids] (multi-select). */
+    fun completeTasks(ids: List<Long>) {
+        viewModelScope.launch {
+            ids.forEach { repository.toggleComplete(it) }
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    fun deleteTasks(ids: List<Long>) {
+        viewModelScope.launch {
+            ids.forEach { repository.deleteTask(it) }
             repository.tryPushLocalChanges()
             CalDavSyncWorker.enqueueNow(app)
         }

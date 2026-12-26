@@ -5,6 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -42,7 +44,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.taskdav.R
+import app.taskdav.domain.forTasks
 import app.taskdav.ui.common.InlineDateTimePicker
+import app.taskdav.ui.common.RecurrencePicker
 import app.taskdav.ui.common.LinkedCalendarSection
 import app.taskdav.ui.common.TagsEditor
 import app.taskdav.ui.common.joinCategories
@@ -113,6 +117,8 @@ fun EditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -170,7 +176,7 @@ fun EditorScreen(
             )
 
             var collectionExpanded by remember { mutableStateOf(false) }
-            val todoCollections = collections.filter { it.supportsVtodo }
+            val todoCollections = collections.forTasks(keep = editor.collectionId)
             val selectedCollection = todoCollections.find { it.id == editor.collectionId }
             ExposedDropdownMenuBox(
                 expanded = collectionExpanded,
@@ -251,6 +257,17 @@ fun EditorScreen(
                     OutlinedButton(onClick = { viewModel.updateDue(null) }) {
                         Text(stringResource(R.string.editor_clear_due))
                     }
+                    RecurrencePicker(
+                        rrule = editor.rrule,
+                        startMillis = editor.dueMillis,
+                        allDay = false,
+                        onChange = viewModel::updateRrule,
+                    )
+                    app.taskdav.ui.common.ReminderPicker(
+                        minutes = editor.reminderMinutes,
+                        sound = editor.reminderSound,
+                        onChange = viewModel::updateReminder,
+                    )
                 } else {
                     Text(
                         stringResource(R.string.editor_no_due),
@@ -260,6 +277,11 @@ fun EditorScreen(
                     OutlinedButton(
                         onClick = { viewModel.updateDue(System.currentTimeMillis()) },
                     ) { Text(stringResource(R.string.editor_set_due)) }
+                    Text(
+                        stringResource(R.string.editor_repeat_needs_due),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    )
                 }
 
                 Text(stringResource(R.string.editor_calendar_link), style = MaterialTheme.typography.titleMedium)

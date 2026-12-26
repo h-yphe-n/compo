@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import app.taskdav.R
+import app.taskdav.domain.EventExceptions
 import app.taskdav.caldav.IcalMapper
 import app.taskdav.data.EventEntity
 import app.taskdav.data.NoteEntity
@@ -39,6 +40,7 @@ object ItemShare {
             existingRaw = task.icsRaw,
             isCategory = task.isCategory,
             sortOrder = task.sortOrder,
+            rrule = task.rrule,
         )
         share(
             context,
@@ -80,6 +82,10 @@ object ItemShare {
             dtEndMillis = end,
             allDay = event.allDay,
             rrule = event.rrule,
+            tzid = event.tzid,
+            floating = event.floating,
+            exdates = EventExceptions.parseExdates(event.exdates).toList(),
+            overrides = EventExceptions.parseOverrides(event.overrides),
         )
         share(
             context,

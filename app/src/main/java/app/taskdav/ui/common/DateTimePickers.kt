@@ -17,6 +17,7 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DatePickerState
 import androidx.compose.material3.DisplayMode
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,7 @@ fun InlineDateTimePicker(
     valueMillis: Long,
     onValueChange: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    showTime: Boolean = true,
 ) {
     val context = LocalContext.current
     val dateLabel = rememberFormattedDate(valueMillis)
@@ -79,14 +81,16 @@ fun InlineDateTimePicker(
                     Icon(Icons.Outlined.CalendarMonth, contentDescription = null)
                 },
             )
-            FilterChip(
-                selected = false,
-                onClick = { showTimePicker = true },
-                label = { Text(DateFormats.time(context, valueMillis)) },
-                leadingIcon = {
-                    Icon(Icons.Outlined.Schedule, contentDescription = null)
-                },
-            )
+            if (showTime) {
+                FilterChip(
+                    selected = false,
+                    onClick = { showTimePicker = true },
+                    label = { Text(DateFormats.time(context, valueMillis)) },
+                    leadingIcon = {
+                        Icon(Icons.Outlined.Schedule, contentDescription = null)
+                    },
+                )
+            }
         }
     }
 
@@ -125,7 +129,7 @@ fun InlineDateTimePicker(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TimePicker(state = timeState)
+                    ModernTimePicker(state = timeState)
                 }
             },
             confirmButton = {
@@ -192,7 +196,7 @@ fun DateTimePickerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TimePicker(state = timeState)
+                    ModernTimePicker(state = timeState)
                 }
             },
             confirmButton = {
@@ -221,7 +225,7 @@ fun DateTimePickerDialog(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AppDatePickerDialog(
+internal fun AppDatePickerDialog(
     initialMillis: Long,
     onDismiss: () -> Unit,
     onConfirmUtcMidnight: (Long) -> Unit,
@@ -339,3 +343,39 @@ fun joinCategories(tags: List<String>): String? =
     tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         .takeIf { it.isNotEmpty() }
         ?.joinToString(",")
+
+
+/** Time picker with the app's modern typeface and evenly spaced digits instead of the default serif display font. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModernTimePicker(state: androidx.compose.material3.TimePickerState) {
+    val base = androidx.compose.material3.MaterialTheme.typography
+    val family = base.bodyLarge.fontFamily
+    val modern = base.copy(
+        displayLarge = base.displayLarge.copy(
+            fontFamily = family,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+            fontSize = 50.sp,
+            letterSpacing = (-1).sp,
+            fontFeatureSettings = "tnum",
+        ),
+        displayMedium = base.displayMedium.copy(fontFamily = family),
+        labelMedium = base.labelMedium.copy(
+            fontFamily = family,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+        ),
+        bodyLarge = base.bodyLarge.copy(
+            fontFamily = family,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+            fontSize = 16.sp,
+            fontFeatureSettings = "tnum",
+        ),
+    )
+    androidx.compose.material3.MaterialTheme(
+        colorScheme = androidx.compose.material3.MaterialTheme.colorScheme,
+        typography = modern,
+        shapes = androidx.compose.material3.MaterialTheme.shapes,
+    ) {
+        TimePicker(state = state)
+    }
+}
