@@ -13,18 +13,44 @@ android {
         applicationId = "app.taskdav"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        // CI builds count upwards (run number + 100) so every new build installs as an update over the old one.
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(100)) ?: 2
+        // Release builds pass the tag (e.g. v1.1.0 -> 1.1.0) in COMPO_VERSION_NAME
+        versionName = System.getenv("COMPO_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Fixed signing key for CI builds: Android only installs an APK as an update when it is signed with the
+    // same key as the installed app. Without this, every GitHub runner generates a new random debug key.
+    val ciKeystore = System.getenv("COMPO_KEYSTORE_FILE")
+    if (!ciKeystore.isNullOrBlank()) {
+        signingConfigs {
+            create("compoCi") {
+                storeFile = file(ciKeystore)
+                storePassword = System.getenv("COMPO_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("COMPO_KEY_ALIAS")
+                keyPassword = System.getenv("COMPO_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (!ciKeystore.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("compoCi")
+            }
+        }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // -PnoMinify skips R8 (bigger APK, but safe if shrinking ever breaks reflection-heavy libraries)
+            val shrink = !project.hasProperty("noMinify")
+            isMinifyEnabled = shrink
+            isShrinkResources = shrink
+            // CI: same fixed key as the debug builds, so a release installs as an update over them.
             // F-Droid signs its own builds. For a local installable release APK:
             //   ./gradlew assembleRelease -PuseDebugKeystore
-            if (project.hasProperty("useDebugKeystore")) {
+            if (!ciKeystore.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("compoCi")
+            } else if (project.hasProperty("useDebugKeystore")) {
                 signingConfig = signingConfigs.getByName("debug")
             }
             proguardFiles(
