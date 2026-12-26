@@ -1,0 +1,98 @@
+name: Release
+
+# Builds a signed release APK and publishes it as a GitHub Release.
+#  - Push a tag such as v1.1.0, or
+#  - run it by hand: Actions -> Release -> Run workflow (enter the version).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without v, e.g. 1.1.0"
+        required: true
+      minify:
+        description: "Shrink with R8 (smaller APK; test it before relying on it)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - name: Grant execute permission for Gradlew
+        run: chmod +x gradlew
+
+      - name: Work out the version
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${{ inputs.version }}"
+          fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "COMPO_VERSION_NAME=$V" >> "$GITHUB_ENV"
+          FLAGS="-PnoMinify"
+          if [ "${{ inputs.minify }}" = "true" ]; then FLAGS=""; fi
+          echo "GRADLE_FLAGS=$FLAGS" >> "$GITHUB_ENV"
+
+      # A release must be signed with the same key as your existing builds, otherwise it cannot update them.
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Signing secrets are missing (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/compo.keystore"
+          echo "COMPO_KEYSTORE_FILE=$RUNNER_TEMP/compo.keystore" >> "$GITHUB_ENV"
+          echo "COMPO_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "COMPO_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "COMPO_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Assemble release APK
+        run: ./gradlew assembleRelease $GRADLE_FLAGS --stacktrace --no-daemon
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk "compo-$VERSION.apk"
+
+      - name: Keep a copy as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: compo-${{ env.VERSION }}
+          path: compo-${{ env.VERSION }}.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "compo-$VERSION.apk" \
+            --title "compo $VERSION" \
+            --generate-notes \
+            --target "$GITHUB_SHA"
