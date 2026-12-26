@@ -72,14 +72,26 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
+import app.taskdav.ui.common.LocalHomeBackEnabled
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import app.taskdav.R
 import app.taskdav.data.LanguagePreference
 import app.taskdav.data.LocaleHelper
+import app.taskdav.domain.HolidayService
 import app.taskdav.data.SyncBackend
 import app.taskdav.sync.CalDavSyncWorker
+import app.taskdav.calendar.PendingEventCompose
+import androidx.compose.ui.platform.LocalContext
+import app.taskdav.ui.share.QuickAddDialog
+import app.taskdav.ui.share.ShareDialog
+import app.taskdav.domain.SharedText
+import app.taskdav.domain.QuickCreate
+import android.widget.Toast
 import app.taskdav.ui.calendar.CalendarScreen
 import app.taskdav.ui.calendar.CalendarViewModel
 import app.taskdav.ui.common.BottomEdgeFade
@@ -93,12 +105,20 @@ import app.taskdav.ui.notes.NoteEditorScreen
 import app.taskdav.ui.notes.NoteEditorViewModel
 import app.taskdav.ui.notes.NotesScreen
 import app.taskdav.ui.notes.NotesViewModel
-import app.taskdav.ui.onboarding.OnboardingScreen
+import app.taskdav.ui.setup.SetupWizardScreen
+import app.taskdav.domain.SearchKind
+import app.taskdav.ui.search.SearchScreen
 import app.taskdav.ui.settings.AccountSettingsScreen
 import app.taskdav.ui.settings.AppearanceSettingsScreen
+import app.taskdav.ui.settings.CalendarSourcesScreen
+import app.taskdav.ui.settings.BackupScreen
+import app.taskdav.ui.settings.SyncLogScreen
 import app.taskdav.ui.settings.CollectionsSettingsScreen
+import app.taskdav.ui.settings.DefaultsSettingsScreen
+import app.taskdav.ui.settings.TemplatesScreen
 import app.taskdav.ui.settings.CreditsSettingsScreen
 import app.taskdav.ui.settings.ExportSettingsScreen
+import app.taskdav.ui.settings.HolidaySettingsScreen
 import app.taskdav.ui.settings.PrivacySettingsScreen
 import app.taskdav.ui.settings.SettingsHubScreen
 import app.taskdav.ui.setup.SetupViewModel
@@ -108,6 +128,7 @@ import app.taskdav.ui.tasks.TasksScreen
 import app.taskdav.ui.tasks.TasksViewModel
 import app.taskdav.ui.theme.TaskDavRadii
 import app.taskdav.ui.theme.TaskDavTheme
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -116,6 +137,10 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         val app = application as TaskDavApp
         val fromCalendarIntent = app.consumeCalendarIntent(intent)
+        if (savedInstanceState == null) {
+            app.consumeShareIntent(intent)
+            app.consumeQuickAddIntent(intent)
+        }
         val widgetNav = app.parseWidgetIntent(intent)
         setContent {
             var language by remember { mutableStateOf(LocaleHelper.current(app)) }
@@ -129,7 +154,11 @@ class MainActivity : AppCompatActivity() {
                         onLanguageChange = { pref ->
                             language = pref
                             LocaleHelper.persist(app, pref)
+                            java.util.Locale.setDefault(LocaleHelper.localeOf(app))
                             app.notifyWidgetsChanged()
+                            lifecycleScope.launch {
+                                runCatching { HolidayService.renameAll(app) }
+                            }
                         },
                     )
                 }
@@ -142,6 +171,8 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         val app = application as TaskDavApp
         app.consumeCalendarIntent(intent)
+        app.consumeShareIntent(intent)
+        app.consumeQuickAddIntent(intent)
         app.parseWidgetIntent(intent)?.let { app.offerWidgetNavigation(it) }
     }
 }
@@ -166,14 +197,19 @@ private fun TaskDavNav(
             )
         }
         false -> {
-            OnboardingScreen(
+            val wizardVm: SetupViewModel = viewModel(
+                factory = SetupViewModel.Factory(app, app.repository),
+            )
+            SetupWizardScreen(
+                viewModel = wizardVm,
                 language = language,
                 onLanguageChange = onLanguageChange,
                 onFinished = {
                     scope.launch {
-                        app.repository.setSyncBackend(SyncBackend.LOCAL)
-                        app.repository.ensureLocalWorkspace()
-                        app.notifySyncBackendChanged()
+                        if (app.repository.syncBackend() == SyncBackend.LOCAL) {
+                            app.repository.ensureLocalWorkspace()
+                            app.notifySyncBackendChanged()
+                        }
                         app.onboardingStore.setCompleted(true)
                     }
                 },
@@ -232,23 +268,88 @@ private fun TaskDavMainNav(
             when {
                 nav.taskId != null -> navController.navigate("task/${nav.taskId}")
                 nav.noteId != null -> navController.navigate("noteEditor?noteId=${nav.noteId}")
+                nav.newKind == "task" -> navController.navigate("editor?taskId=-1")
+                nav.newKind == "note" -> navController.navigate("noteEditor?noteId=-1")
+                nav.newKind == "event" -> {
+                    val hour = 60 * 60 * 1000L
+                    val start = (System.currentTimeMillis() / hour + 1) * hour
+                    app.offerPendingEventCompose(
+                        PendingEventCompose(beginMillis = start, endMillis = start + hour),
+                    )
+                }
             }
         }
-        if (initialWidgetNav?.taskId != null || initialWidgetNav?.noteId != null) {
+        if (initialWidgetNav?.taskId != null || initialWidgetNav?.noteId != null ||
+            initialWidgetNav?.newKind != null
+        ) {
             applyWidgetNav(initialWidgetNav)
         }
         app.widgetNavigation.collect { applyWidgetNav(it) }
     }
 
-    NavHost(
-        navController = navController,
-        startDestination = start,
-        enterTransition = { EnterTransition.None },
-        exitTransition = { ExitTransition.None },
-        popEnterTransition = { EnterTransition.None },
-        popExitTransition = { ExitTransition.None },
-    ) {
-        composable("home") {
+    // Text shared from another app: ask whether it becomes a note, task or event
+    val shared by app.pendingShare.collectAsStateWithLifecycle()
+    val shareScope = rememberCoroutineScope()
+    val shareContext = LocalContext.current
+    fun handleShare(s: SharedText, kind: String) {
+        app.pendingShare.value = null
+        if (kind == "event") {
+            val hour = 60 * 60 * 1000L
+            val begin = (System.currentTimeMillis() / hour + 1) * hour
+            app.offerPendingEventCompose(
+                PendingEventCompose(title = s.title, description = s.body, beginMillis = begin, endMillis = begin + hour),
+            )
+            goHome("calendar")
+            return
+        }
+        shareScope.launch {
+            try {
+                if (kind == "note") {
+                    val id = QuickCreate.note(app, s.title, s.body)
+                    navController.navigate("noteEditor?noteId=$id")
+                } else {
+                    val id = QuickCreate.task(app, s.title, s.body)
+                    navController.navigate("task/$id")
+                }
+            } catch (e: IllegalStateException) {
+                Toast.makeText(shareContext, R.string.share_failed_no_list, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    shared?.let { s ->
+        ShareDialog(
+            shared = s,
+            onNote = { handleShare(s, "note") },
+            onTask = { handleShare(s, "task") },
+            onEvent = { handleShare(s, "event") },
+            onDismiss = { app.pendingShare.value = null },
+        )
+    }
+
+    // Quick add dialog from the navigation widget
+    val quickAddOpen by app.showQuickAdd.collectAsStateWithLifecycle()
+    if (quickAddOpen) {
+        fun openEditor(kind: String, tab: String) {
+            app.showQuickAdd.value = false
+            app.offerWidgetNavigation(WidgetNavigation(tab = tab, taskId = null, noteId = null, newKind = kind))
+        }
+        QuickAddDialog(
+            onDismiss = { app.showQuickAdd.value = false },
+            onTask = { openEditor("task", "tasks") },
+            onEvent = { openEditor("event", "calendar") },
+            onNote = { openEditor("note", "notes") },
+        )
+    }
+
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val atHome = (backStackEntry?.destination?.route ?: start) == "home"
+    // Once shown, the home screen stays composed under every other page: going back no longer rebuilds it
+    var homeShown by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(atHome) { if (atHome) homeShown = true }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (atHome || homeShown) {
+            CompositionLocalProvider(LocalHomeBackEnabled provides atHome) {
             HomeScaffold(
                 app = app,
                 selectedTab = homeTab,
@@ -274,133 +375,201 @@ private fun TaskDavMainNav(
                     if (id == null) navController.navigate("noteEditor?noteId=-1")
                     else navController.navigate("noteEditor?noteId=$id")
                 },
+                onSearch = { navController.navigate("search") },
             )
-        }
-
-        composable(
-            route = "task/{taskId}",
-            arguments = listOf(
-                navArgument("taskId") { type = NavType.LongType },
-            ),
-        ) { entry ->
-            val taskId = entry.arguments?.getLong("taskId") ?: return@composable
-            val factory = remember(taskId) {
-                TaskDetailViewModel.Factory(app, app.repository, taskId)
             }
-            val vm: TaskDetailViewModel = viewModel(factory = factory)
-            TaskDetailScreen(
-                viewModel = vm,
-                onBack = { navController.popBackStack() },
-                onEdit = { navController.navigate("editor?taskId=$taskId") },
-                onOpenSubtask = { id -> navController.navigate("task/$id") },
-            )
         }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (atHome) Modifier
+                    else Modifier
+                        .background(MaterialTheme.colorScheme.background)
+                        .pointerInput(Unit) {},
+                ),
+        ) {
+        NavHost(
+            navController = navController,
+            startDestination = start,
+            enterTransition = { EnterTransition.None },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { ExitTransition.None },
+        ) {
+            composable("home") {
+                // The home screen is kept composed outside the NavHost (see TaskDavMainNav): going back is instant.
+            }
 
-        composable("settings/account") {
-            val vm: SetupViewModel = viewModel(
-                factory = SetupViewModel.Factory(app, app.repository),
-            )
-            AccountSettingsScreen(
-                viewModel = vm,
-                onBack = {
-                    if (!navController.popBackStack()) {
-                        goHome("settings")
-                    }
-                },
-                onOpenCollections = {
-                    navController.navigate("settings/collections") {
-                        popUpTo("settings/account") { inclusive = false }
-                    }
-                },
-                onLocalReady = {
-                    homeTab = "home"
-                    navController.navigate("home") {
-                        popUpTo("settings/account") { inclusive = true }
-                        launchSingleTop = true
-                    }
-                },
-            )
-        }
-        composable("settings/collections") {
-            val vm: SetupViewModel = viewModel(
-                factory = SetupViewModel.Factory(app, app.repository),
-            )
-            CollectionsSettingsScreen(
-                viewModel = vm,
-                onBack = {
-                    if (app.repository.accountConfigured()) {
-                        homeTab = "settings"
+            composable("search") {
+                SearchScreen(
+                    repository = app.repository,
+                    onBack = { navController.popBackStack() },
+                    onOpen = { hit ->
+                        when (hit.kind) {
+                            SearchKind.TASK -> navController.navigate("task/${hit.id}")
+                            SearchKind.NOTE -> navController.navigate("noteEditor?noteId=${hit.id}")
+                            SearchKind.EVENT -> {
+                                hit.atMillis?.let { app.calendarJumpDay.value = CalendarViewModel.startOfDay(it) }
+                                goHome("calendar")
+                            }
+                        }
+                    },
+                )
+            }
+
+            composable(
+                route = "task/{taskId}",
+                arguments = listOf(
+                    navArgument("taskId") { type = NavType.LongType },
+                ),
+            ) { entry ->
+                val taskId = entry.arguments?.getLong("taskId") ?: return@composable
+                val factory = remember(taskId) {
+                    TaskDetailViewModel.Factory(app, app.repository, taskId)
+                }
+                val vm: TaskDetailViewModel = viewModel(factory = factory)
+                TaskDetailScreen(
+                    viewModel = vm,
+                    onBack = { navController.popBackStack() },
+                    onEdit = { navController.navigate("editor?taskId=$taskId") },
+                    onOpenSubtask = { id -> navController.navigate("task/$id") },
+                )
+            }
+
+            composable("settings/account") {
+                val vm: SetupViewModel = viewModel(
+                    factory = SetupViewModel.Factory(app, app.repository),
+                )
+                AccountSettingsScreen(
+                    viewModel = vm,
+                    onBack = {
+                        if (!navController.popBackStack()) {
+                            goHome("settings")
+                        }
+                    },
+                    onOpenCollections = {
+                        navController.navigate("settings/collections") {
+                            popUpTo("settings/account") { inclusive = false }
+                        }
+                    },
+                    onLocalReady = {
+                        homeTab = "home"
                         navController.navigate("home") {
                             popUpTo("settings/account") { inclusive = true }
                             launchSingleTop = true
                         }
-                    } else {
-                        navController.popBackStack()
-                    }
-                },
-                onDone = {
-                    CalDavSyncWorker.enqueueNow(app)
-                    homeTab = "home"
-                    navController.navigate("home") {
-                        popUpTo("settings/account") { inclusive = true }
-                        launchSingleTop = true
-                    }
-                },
-            )
-        }
-        composable("settings/appearance") {
-            AppearanceSettingsScreen(
-                language = language,
-                onLanguageChange = onLanguageChange,
-                onBack = { navController.popBackStack() },
-            )
-        }
-        composable("settings/export") {
-            ExportSettingsScreen(onBack = { navController.popBackStack() })
-        }
-        composable("settings/privacy") {
-            PrivacySettingsScreen(onBack = { navController.popBackStack() })
-        }
-        composable("settings/credits") {
-            CreditsSettingsScreen(onBack = { navController.popBackStack() })
-        }
-
-        composable(
-            route = "editor?taskId={taskId}&parentUid={parentUid}&collectionId={collectionId}&isCategory={isCategory}",
-            arguments = listOf(
-                navArgument("taskId") { type = NavType.LongType; defaultValue = -1L },
-                navArgument("parentUid") {
-                    type = NavType.StringType
-                    nullable = true
-                    defaultValue = null
-                },
-                navArgument("collectionId") { type = NavType.LongType; defaultValue = -1L },
-                navArgument("isCategory") { type = NavType.IntType; defaultValue = 0 },
-            ),
-        ) { entry ->
-            val taskId = (entry.arguments?.getLong("taskId") ?: -1L).takeIf { it >= 0 }
-            val parentUid = entry.arguments?.getString("parentUid")
-            val collectionId = (entry.arguments?.getLong("collectionId") ?: -1L).takeIf { it >= 0 }
-            val isCategory = (entry.arguments?.getInt("isCategory") ?: 0) == 1
-            val factory = remember(taskId, parentUid, collectionId, isCategory) {
-                EditorViewModel.Factory(app, app.repository, taskId, parentUid, collectionId, isCategory)
+                    },
+                )
             }
-            val vm: EditorViewModel = viewModel(factory = factory)
-            EditorScreen(viewModel = vm, onBack = { navController.popBackStack() })
-        }
-
-        composable(
-            route = "noteEditor?noteId={noteId}",
-            arguments = listOf(
-                navArgument("noteId") { type = NavType.LongType; defaultValue = -1L },
-            ),
-        ) { entry ->
-            val noteId = (entry.arguments?.getLong("noteId") ?: -1L).takeIf { it >= 0 }
-            val factory = remember(noteId) {
-                NoteEditorViewModel.Factory(app, app.repository, noteId)
+            composable("settings/collections") {
+                val vm: SetupViewModel = viewModel(
+                    factory = SetupViewModel.Factory(app, app.repository),
+                )
+                CollectionsSettingsScreen(
+                    viewModel = vm,
+                    onBack = {
+                        if (app.repository.accountConfigured()) {
+                            homeTab = "settings"
+                            navController.navigate("home") {
+                                popUpTo("settings/account") { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        } else {
+                            navController.popBackStack()
+                        }
+                    },
+                    onDone = {
+                        CalDavSyncWorker.enqueueNow(app)
+                        homeTab = "home"
+                        navController.navigate("home") {
+                            popUpTo("settings/account") { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    },
+                )
             }
-            val vm: NoteEditorViewModel = viewModel(factory = factory)
-            NoteEditorScreen(viewModel = vm, onBack = { navController.popBackStack() })
+            composable("settings/appearance") {
+                AppearanceSettingsScreen(
+                    language = language,
+                    onLanguageChange = onLanguageChange,
+                    onBack = { navController.popBackStack() },
+                )
+            }
+            composable("settings/export") {
+                ExportSettingsScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/defaults") {
+                DefaultsSettingsScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/templates") {
+                TemplatesScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenTask = { id -> navController.navigate("task/$id") },
+                    onOpenCalendar = { goHome("calendar") },
+                    onOpenNote = { id -> navController.navigate("noteEditor?noteId=$id") },
+                )
+            }
+            composable("settings/backup") {
+                BackupScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenDataExport = { navController.navigate("settings/export") },
+                )
+            }
+            composable("settings/synclog") {
+                SyncLogScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/sources") {
+                CalendarSourcesScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/holidays") {
+                HolidaySettingsScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/privacy") {
+                PrivacySettingsScreen(onBack = { navController.popBackStack() })
+            }
+            composable("settings/credits") {
+                CreditsSettingsScreen(onBack = { navController.popBackStack() })
+            }
+
+            composable(
+                route = "editor?taskId={taskId}&parentUid={parentUid}&collectionId={collectionId}&isCategory={isCategory}",
+                arguments = listOf(
+                    navArgument("taskId") { type = NavType.LongType; defaultValue = -1L },
+                    navArgument("parentUid") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                    navArgument("collectionId") { type = NavType.LongType; defaultValue = -1L },
+                    navArgument("isCategory") { type = NavType.IntType; defaultValue = 0 },
+                ),
+            ) { entry ->
+                val taskId = (entry.arguments?.getLong("taskId") ?: -1L).takeIf { it >= 0 }
+                val parentUid = entry.arguments?.getString("parentUid")
+                val collectionId = (entry.arguments?.getLong("collectionId") ?: -1L).takeIf { it >= 0 }
+                val isCategory = (entry.arguments?.getInt("isCategory") ?: 0) == 1
+                val factory = remember(taskId, parentUid, collectionId, isCategory) {
+                    EditorViewModel.Factory(app, app.repository, taskId, parentUid, collectionId, isCategory)
+                }
+                val vm: EditorViewModel = viewModel(factory = factory)
+                EditorScreen(viewModel = vm, onBack = { navController.popBackStack() })
+            }
+
+            composable(
+                route = "noteEditor?noteId={noteId}",
+                arguments = listOf(
+                    navArgument("noteId") { type = NavType.LongType; defaultValue = -1L },
+                ),
+            ) { entry ->
+                val noteId = (entry.arguments?.getLong("noteId") ?: -1L).takeIf { it >= 0 }
+                val factory = remember(noteId) {
+                    NoteEditorViewModel.Factory(app, app.repository, noteId)
+                }
+                val vm: NoteEditorViewModel = viewModel(factory = factory)
+                NoteEditorScreen(viewModel = vm, onBack = { navController.popBackStack() })
+            }
+        }
         }
     }
 }
@@ -414,12 +583,24 @@ private fun HomeScaffold(
     onEditTask: (Long?, Boolean, Long?) -> Unit,
     onAddSubtask: (String, Long) -> Unit,
     onEditNote: (Long?) -> Unit,
+    onSearch: () -> Unit = {},
 ) {
     val syncBackend by app.syncBackend.collectAsStateWithLifecycle()
     val isOnline by app.isOnline.collectAsStateWithLifecycle()
+    val serverReachable by app.serverReachable.collectAsStateWithLifecycle()
+
+    // Check server reachability while the app is visible: on start, on network change, then every 60 s.
+    LaunchedEffect(isOnline, syncBackend) {
+        if (syncBackend != SyncBackend.CALDAV) return@LaunchedEffect
+        if (!isOnline) { app.markServerUnreachable(); return@LaunchedEffect }
+        while (true) {
+            app.checkServerReachable()
+            kotlinx.coroutines.delay(60_000)
+        }
+    }
 
     // Tabs aren't Nav destinations — send system back to Home before exiting the app.
-    BackHandler(enabled = selectedTab != "home") {
+    BackHandler(enabled = LocalHomeBackEnabled.current && selectedTab != "home") {
         onSelectTab("home")
     }
 
@@ -453,6 +634,7 @@ private fun HomeScaffold(
                         onSeeAllTasks = { onSelectTab("tasks") },
                         onSeeAllNotes = { onSelectTab("notes") },
                         onSeeCalendar = { onSelectTab("calendar") },
+                        onSearch = onSearch,
                     )
                 }
                 KeepAliveTab(visible = selectedTab == "calendar") {
@@ -482,6 +664,12 @@ private fun HomeScaffold(
                         onSyncing = { onOpenSettingsPage("settings/account") },
                         onAppearance = { onOpenSettingsPage("settings/appearance") },
                         onExport = { onOpenSettingsPage("settings/export") },
+                        onHolidays = { onOpenSettingsPage("settings/holidays") },
+                        onDefaults = { onOpenSettingsPage("settings/defaults") },
+                        onSources = { onOpenSettingsPage("settings/sources") },
+                        onTemplates = { onOpenSettingsPage("settings/templates") },
+                        onBackup = { onOpenSettingsPage("settings/backup") },
+                        onSyncLog = { onOpenSettingsPage("settings/synclog") },
                         onPrivacy = { onOpenSettingsPage("settings/privacy") },
                         onCredits = { onOpenSettingsPage("settings/credits") },
                     )
@@ -504,6 +692,12 @@ private fun HomeScaffold(
                 isOnline = isOnline,
                 modifier = Modifier.align(Alignment.TopCenter),
             )
+            if (syncBackend == SyncBackend.CALDAV) {
+                ServerStatusChip(
+                    reachable = serverReachable,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                )
+            }
         }
     }
 }
@@ -625,6 +819,41 @@ private fun ExpressiveBottomNav(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ServerStatusChip(
+    reachable: Boolean?,
+    modifier: Modifier = Modifier,
+) {
+    val color = when (reachable) {
+        true -> Color(0xFF2E7D32)
+        false -> Color(0xFFD32F2F)
+        null -> Color(0xFF9E9E9E)
+    }
+    val label = when (reachable) {
+        true -> stringResource(R.string.server_online)
+        false -> stringResource(R.string.server_offline)
+        null -> "…"
+    }
+    Surface(
+        modifier = modifier.padding(top = 10.dp, end = 12.dp),
+        shape = RoundedCornerShape(TaskDavRadii.pill),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .background(color, androidx.compose.foundation.shape.CircleShape),
+            )
+            Text(label, style = MaterialTheme.typography.labelSmall)
         }
     }
 }

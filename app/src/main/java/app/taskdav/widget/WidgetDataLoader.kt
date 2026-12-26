@@ -5,6 +5,7 @@ import app.taskdav.R
 import app.taskdav.TaskDavApp
 import app.taskdav.data.EventEntity
 import app.taskdav.data.LocaleHelper
+import app.taskdav.domain.AttendeeFormat
 import app.taskdav.domain.EventRecurrence
 import app.taskdav.domain.TaskTreeBuilder
 import app.taskdav.ui.calendar.CalendarViewModel
@@ -22,6 +23,8 @@ data class WidgetEventRow(
     val id: Long,
     val title: String,
     val timeLabel: String,
+    /** "With x, y" or null when nobody was added. */
+    val with: String? = null,
 )
 
 data class WidgetTaskRow(
@@ -71,8 +74,11 @@ object WidgetDataLoader {
         val todayStart = CalendarViewModel.startOfDay(now)
         val tomorrowStart = todayStart + TimeUnit.DAYS.toMillis(1)
         val events = app.database.events().getActive()
-        val today = EventRecurrence.expandAll(events, todayStart, tomorrowStart)
+        val todayAll = EventRecurrence.expandAll(events, todayStart, tomorrowStart)
             .sortedBy { it.dtStartMillis ?: Long.MAX_VALUE }
+        // Nearest first: all-day, ongoing and upcoming events on top, already finished ones after them.
+        val (upcoming, finished) = todayAll.partition { eventStillRelevant(it, now) || it.allDay }
+        val today = upcoming + finished
         val loc = locale(context)
         val header = SimpleDateFormat("EEE, MMM d", loc).format(Date(todayStart))
         return CalendarWidgetModel(
@@ -88,6 +94,7 @@ object WidgetDataLoader {
                         event.dtStartMillis != null -> DateFormats.time(strings, event.dtStartMillis)
                         else -> "—"
                     },
+                    with = AttendeeFormat.withLine(strings, event.attendees),
                 )
             },
         )
@@ -138,7 +145,12 @@ object WidgetDataLoader {
             subtitle = subtitle,
             events = expanded.map { event ->
                 val startMillis = event.dtStartMillis
-                val day = startMillis?.let { dayFmt.format(Date(it)) } ?: ""
+                val shownStart = if (event.allDay && startMillis != null) {
+                    CalendarViewModel.utcDateToLocalMidnight(startMillis)
+                } else {
+                    startMillis
+                }
+                val day = shownStart?.let { dayFmt.format(Date(it)) } ?: ""
                 val time = when {
                     event.allDay -> strings.getString(R.string.all_day)
                     startMillis != null -> DateFormats.time(strings, startMillis)
@@ -150,6 +162,7 @@ object WidgetDataLoader {
                         strings.getString(R.string.widget_fallback_event)
                     },
                     timeLabel = if (day.isBlank()) time else "$day · $time",
+                    with = AttendeeFormat.withLine(strings, event.attendees),
                 )
             },
         )
@@ -157,7 +170,15 @@ object WidgetDataLoader {
 
     /** True while the occurrence has not finished (ongoing or future). */
     private fun eventStillRelevant(event: EventEntity, now: Long): Boolean {
-        val start = event.dtStartMillis ?: return false
+        val rawStart = event.dtStartMillis ?: return false
+        if (event.allDay) {
+            // All-day events are stored as UTC midnight dates; compare in local time.
+            val s = CalendarViewModel.utcDateToLocalMidnight(rawStart)
+            val e = event.dtEndMillis?.takeIf { it > rawStart }?.let { CalendarViewModel.utcDateToLocalMidnight(it) }
+                ?: CalendarViewModel.addDays(s, 1)
+            return e > now
+        }
+        val start = rawStart
         val end = event.dtEndMillis?.takeIf { it > start }
             ?: if (event.allDay) {
                 start + TimeUnit.DAYS.toMillis(1)
@@ -209,7 +230,7 @@ object WidgetDataLoader {
     suspend fun loadNotes(context: Context): NotesWidgetModel {
         val strings = localized(context)
         val app = context.applicationContext as TaskDavApp
-        val notes = app.repository.observeRecentNotes(40).first()
+        val notes = app.repository.observeRecentNotes(500).first()
         return NotesWidgetModel(
             notes = notes.map { note ->
                 WidgetNoteRow(

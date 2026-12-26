@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.taskdav.R
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.caldav.IcalMapper
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.NoteEntity
@@ -24,6 +25,7 @@ import kotlinx.coroutines.launch
 data class NotesUiState(
     val collectionFilter: Long? = null,
     val tagFilter: String? = null,
+    val query: String = "",
     val availableTags: List<String> = emptyList(),
     val notes: List<NoteEntity> = emptyList(),
     val syncing: Boolean = false,
@@ -47,6 +49,7 @@ data class NoteEditorState(
 private data class NotesFilters(
     val collectionFilter: Long? = null,
     val tagFilter: String? = null,
+    val query: String = "",
     val syncing: Boolean = false,
     val error: String? = null,
     val syncMessage: String? = null,
@@ -71,14 +74,22 @@ class NotesViewModel(
             .distinct()
             .sortedBy { it.lowercase() }
         val tagFilter = f.tagFilter?.takeIf { it in tags }
+        val q = f.query.trim()
         val notes = allNotes.filter { note ->
             (f.collectionFilter == null || note.collectionId == f.collectionFilter) &&
-                (tagFilter == null || tagFilter in parseCategories(note.categories))
+                (tagFilter == null || tagFilter in parseCategories(note.categories)) &&
+                (
+                    q.isEmpty() ||
+                        note.summary.contains(q, ignoreCase = true) ||
+                        (note.description?.contains(q, ignoreCase = true) == true) ||
+                        parseCategories(note.categories).any { it.contains(q, ignoreCase = true) }
+                    )
         }.sortedByDescending { it.updatedAt }
 
         NotesUiState(
             collectionFilter = f.collectionFilter,
             tagFilter = tagFilter,
+            query = f.query,
             availableTags = tags,
             notes = notes,
             syncing = f.syncing,
@@ -98,6 +109,10 @@ class NotesViewModel(
         filters.update { it.copy(collectionFilter = id) }
     }
 
+    fun setQuery(q: String) {
+        filters.update { it.copy(query = q) }
+    }
+
     fun setTagFilter(tag: String?) {
         filters.update { it.copy(tagFilter = tag) }
     }
@@ -109,7 +124,7 @@ class NotesViewModel(
                 val msg = repository.syncNow()
                 filters.update { it.copy(syncing = false, syncMessage = msg) }
             } catch (e: Exception) {
-                filters.update { it.copy(syncing = false, error = e.message) }
+                filters.update { it.copy(syncing = false, error = FriendlyErrors.exception(e)) }
             }
         }
     }
@@ -117,6 +132,13 @@ class NotesViewModel(
     fun deleteNote(id: Long) {
         viewModelScope.launch {
             repository.deleteNote(id)
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    fun deleteNotes(ids: List<Long>) {
+        viewModelScope.launch {
+            ids.forEach { repository.deleteNote(it) }
             CalDavSyncWorker.enqueueNow(app)
         }
     }
@@ -191,8 +213,46 @@ class NoteEditorViewModel(
         }
     }
 
-    fun updateSummary(v: String) = _state.update { it.copy(summary = v) }
-    fun updateDescription(v: String) = _state.update { it.copy(description = v) }
+    // Undo history (max. 5 steps), only kept while the editor is open.
+    private val undoStack = ArrayDeque<Pair<String, String>>()
+    private var lastSnapshotAt = 0L
+    private val _undoCount = MutableStateFlow(0)
+    val undoCount: StateFlow<Int> = _undoCount.asStateFlow()
+
+    /** Remembers the state before an edit; quick successive keystrokes count as one step. */
+    private fun snapshot() {
+        val now = System.currentTimeMillis()
+        if (now - lastSnapshotAt < 1_000L && undoStack.isNotEmpty()) {
+            lastSnapshotAt = now
+            return
+        }
+        lastSnapshotAt = now
+        val s = _state.value
+        undoStack.addLast(s.summary to s.description)
+        while (undoStack.size > 5) undoStack.removeFirst()
+        _undoCount.value = undoStack.size
+    }
+
+    fun undo() {
+        val prev = undoStack.removeLastOrNull() ?: return
+        lastSnapshotAt = 0L
+        _undoCount.value = undoStack.size
+        _state.update { it.copy(summary = prev.first, description = prev.second) }
+    }
+
+    fun clearUndo() {
+        undoStack.clear()
+        _undoCount.value = 0
+    }
+
+    fun updateSummary(v: String) {
+        if (v != _state.value.summary) snapshot()
+        _state.update { it.copy(summary = v) }
+    }
+    fun updateDescription(v: String) {
+        if (v != _state.value.description) snapshot()
+        _state.update { it.copy(description = v) }
+    }
     fun updateCollection(id: Long) = _state.update { it.copy(collectionId = id) }
     fun updateCategories(c: String?) = _state.update { it.copy(categories = c) }
 
@@ -206,7 +266,7 @@ class NoteEditorViewModel(
             val categories = if (next.isEmpty()) {
                 s.categories
             } else {
-                joinCategories(parseCategories(s.categories) + next)
+                joinCategories(listOf(next)) // one category per note (Nextcloud Notes)
             }
             _state.update { it.copy(categories = categories, saving = true, error = null) }
             try {
@@ -219,10 +279,41 @@ class NoteEditorViewModel(
                     categories = categories,
                 )
                 CalDavSyncWorker.enqueueNow(app)
+                clearUndo()
                 _state.update { it.copy(saving = false, saved = true, error = null) }
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _state.update { it.copy(saving = false, error = e.message) }
+                _state.update { it.copy(saving = false, error = FriendlyErrors.exception(e)) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        clearUndo()
+        super.onCleared()
+    }
+
+    /** Turns the note being edited into a task or event; the note is removed afterwards. */
+    fun convert(toEvent: Boolean) {
+        viewModelScope.launch {
+            val s = _state.value
+            if (!s.ready || s.saving) return@launch
+            _state.update { it.copy(saving = true, error = null) }
+            try {
+                repository.convertNote(
+                    noteId = s.id ?: noteId,
+                    summary = s.summary,
+                    description = s.description,
+                    categories = s.categories,
+                    noteCollectionId = s.collectionId,
+                    toEvent = toEvent,
+                )
+                CalDavSyncWorker.enqueueNow(app)
+                clearUndo()
+                _state.update { it.copy(saving = false, saved = true, error = null) }
+                repository.tryPushLocalChanges()
+            } catch (e: Exception) {
+                _state.update { it.copy(saving = false, error = FriendlyErrors.exception(e)) }
             }
         }
     }

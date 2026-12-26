@@ -3,6 +3,7 @@ package app.taskdav.caldav
 import app.taskdav.data.AccountCredentials
 import at.bitfire.dav4jvm.BasicDigestAuthHandler
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -25,6 +26,41 @@ class CalDavHttpFactory {
             .authenticator(auth)
             .addNetworkInterceptor(auth)
             .build()
+    }
+
+    /** One client for all accounts; the credentials used depend on the server being contacted. */
+    fun createMulti(accounts: List<AccountCredentials>): OkHttpClient {
+        if (accounts.size <= 1) return create(accounts.first())
+        val handlers = accounts.mapNotNull { acc ->
+            val url = acc.baseUrl.trim().toHttpUrlOrNull() ?: return@mapNotNull null
+            "${url.host.lowercase()}:${url.port}" to
+                BasicDigestAuthHandler(null, acc.username, acc.password)
+        }.toMap()
+        val router = HostRoutedAuth(handlers)
+        return OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .authenticator(router)
+            .addNetworkInterceptor(router)
+            .build()
+    }
+}
+
+/** Routes basic/digest authentication to the right account by server host, so one client serves several servers. */
+class HostRoutedAuth(
+    private val handlers: Map<String, BasicDigestAuthHandler>,
+) : okhttp3.Authenticator, okhttp3.Interceptor {
+    private fun key(url: okhttp3.HttpUrl) = "${url.host.lowercase()}:${url.port}"
+
+    override fun authenticate(route: okhttp3.Route?, response: Response): Request? =
+        handlers[key(response.request.url)]?.authenticate(route, response)
+
+    override fun intercept(chain: okhttp3.Interceptor.Chain): Response {
+        val handler = handlers[key(chain.request().url)]
+        return if (handler != null) handler.intercept(chain) else chain.proceed(chain.request())
     }
 }
 

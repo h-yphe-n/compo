@@ -28,27 +28,25 @@ object WidgetTheme {
             else -> AppearanceStore.DEFAULT_SEED_COLOR
         }
         val (light, dark) = schemesFromSeed(Color(seedArgb))
+        val mode = when (val app = context.applicationContext) {
+            is TaskDavApp -> runCatching { app.appearanceStore.themeMode.first() }.getOrDefault("system")
+            else -> "system"
+        }
+        // Forced light/dark: use the same colours for day and night
+        fun cp(l: Color, d: Color) = when (mode) {
+            "light" -> ColorProvider(day = l, night = l)
+            "dark" -> ColorProvider(day = d, night = d)
+            else -> ColorProvider(day = l, night = d)
+        }
         return WidgetColors(
-            primary = ColorProvider(day = light.primary, night = dark.primary),
-            onPrimary = ColorProvider(day = light.onPrimary, night = dark.onPrimary),
-            primaryContainer = ColorProvider(
-                day = light.primaryContainer,
-                night = dark.primaryContainer,
-            ),
-            onPrimaryContainer = ColorProvider(
-                day = light.onPrimaryContainer,
-                night = dark.onPrimaryContainer,
-            ),
-            surface = ColorProvider(day = light.surface, night = dark.surface),
-            onSurface = ColorProvider(day = light.onSurface, night = dark.onSurface),
-            onSurfaceVariant = ColorProvider(
-                day = light.onSurfaceVariant,
-                night = dark.onSurfaceVariant,
-            ),
-            outlineVariant = ColorProvider(
-                day = light.outlineVariant,
-                night = dark.outlineVariant,
-            ),
+            primary = cp(light.primary, dark.primary),
+            onPrimary = cp(light.onPrimary, dark.onPrimary),
+            primaryContainer = cp(light.primaryContainer, dark.primaryContainer),
+            onPrimaryContainer = cp(light.onPrimaryContainer, dark.onPrimaryContainer),
+            surface = cp(light.surface, dark.surface),
+            onSurface = cp(light.onSurface, dark.onSurface),
+            onSurfaceVariant = cp(light.onSurfaceVariant, dark.onSurfaceVariant),
+            outlineVariant = cp(light.outlineVariant, dark.outlineVariant),
         )
     }
 }

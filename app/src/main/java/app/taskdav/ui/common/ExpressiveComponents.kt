@@ -262,6 +262,8 @@ fun PeekCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     accent: Color = MaterialTheme.colorScheme.primary,
+    /** Optional line between title and meta, e.g. "With Anna, Ben". */
+    extra: String? = null,
 ) {
     Surface(
         onClick = onClick,
@@ -285,6 +287,15 @@ fun PeekCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (!extra.isNullOrBlank()) {
+                Text(
+                    extra,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
             if (!meta.isNullOrBlank()) {
                 Text(
                     meta,

@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import app.taskdav.calendar.SystemCalendarImport
 import app.taskdav.calendar.SystemCalendarMirror
 import app.taskdav.calendar.TaskDavCalendarAccount
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.caldav.IcalMapper
 import app.taskdav.caldav.SyncEngine
 import app.taskdav.caldav.SyncMode
@@ -41,6 +42,29 @@ class TaskRepository(
     private val localWorkspaceLock = Mutex()
 
     fun observeCollections(): Flow<List<CollectionEntity>> = db.collections().observeAll()
+
+    /** Global search over tasks, events and notes (title, description, location). */
+    suspend fun search(query: String): List<SearchHit> {
+        val q = query.trim()
+        if (q.length < 2) return emptyList()
+        fun hit(vararg fields: String?) = fields.any { it?.contains(q, ignoreCase = true) == true }
+        val tasks = db.tasks().getActive()
+            .filter { hit(it.summary, it.description) }
+            .sortedWith(compareBy({ it.status == "COMPLETED" }, { it.dueMillis ?: Long.MAX_VALUE }))
+            .take(40)
+            .map { SearchHit(SearchKind.TASK, it.id, it.summary, it.description, it.dueMillis, it.status == "COMPLETED") }
+        val now = System.currentTimeMillis()
+        val events = db.events().getActive()
+            .filter { hit(it.summary, it.description, it.location) }
+            .sortedBy { kotlin.math.abs((it.dtStartMillis ?: 0L) - now) }
+            .take(40)
+            .map { SearchHit(SearchKind.EVENT, it.id, it.summary, it.location ?: it.description, it.dtStartMillis, false) }
+        val notes = db.notes().getActive()
+            .filter { hit(it.summary, it.description) }
+            .take(40)
+            .map { SearchHit(SearchKind.NOTE, it.id, it.summary, it.description, null, false) }
+        return tasks + events + notes
+    }
 
     fun observeTasks(): Flow<List<TaskEntity>> = db.tasks().observeActive()
 
@@ -80,6 +104,8 @@ class TaskRepository(
 
     suspend fun getEventByUid(uid: String): EventEntity? = db.events().getByUid(uid)
 
+    suspend fun getEventById(id: Long): EventEntity? = db.events().getById(id)
+
     /** Load calendar details for a task that has a link but missing local event row. */
     suspend fun ensureLinkedEvent(taskId: Long): EventEntity? =
         syncEngine.ensureLinkedEventForTask(taskId)
@@ -90,8 +116,52 @@ class TaskRepository(
         db.collections().setEnabled(id, enabled)
     }
 
+    suspend fun setCollectionColor(id: Long, argb: Int) {
+        db.collections().setColor(id, argb)
+        (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+    }
+
+    /** Back to the colour the server reports (applied on the next sync). */
+    suspend fun resetCollectionColor(id: Long) {
+        db.collections().unlockColor(id)
+    }
+
     suspend fun saveAccount(credentials: AccountCredentials) {
-        accountStore.save(credentials)
+        accountStore.saveAccount(credentials)
+    }
+
+    fun extraAccounts(): List<AccountCredentials> = accountStore.loadAll().drop(1)
+
+    /**
+     * Adds a second (third, …) server account after checking that the login works.
+     * Throws if the server is unreachable, the login is wrong, or the server is already configured.
+     */
+    suspend fun addExtraAccount(credentials: AccountCredentials) {
+        val key = credentials.hostKey()
+        if (accountStore.loadAll().any { it.hostKey() == key }) {
+            throw IllegalStateException("This server is already configured as an account.")
+        }
+        val created = accountStore.addExtraAccount(credentials)
+        try {
+            syncEngine.refreshCollectionsFor(created)
+        } catch (e: Exception) {
+            accountStore.removeExtraAccount(created.accountId)
+            throw e
+        }
+    }
+
+    /** Removes an additional account together with its local copies of calendars, tasks, events and notes. */
+    suspend fun removeExtraAccount(accountId: String) {
+        if (accountId == app.taskdav.data.DEFAULT_ACCOUNT_ID) return
+        for (c in db.collections().getAll().filter { it.accountId == accountId }) {
+            db.tasks().deleteAllForCollection(c.id)
+            db.events().deleteAllForCollection(c.id)
+            db.notes().deleteAllForCollection(c.id)
+            db.collections().deleteById(c.id)
+        }
+        accountStore.removeExtraAccount(accountId)
+        (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+        refreshReminders()
     }
 
     fun accountConfigured(): Boolean = accountStore.isConfigured()
@@ -162,10 +232,26 @@ class TaskRepository(
         return "Found ${result.collections.size} collections"
     }
 
-    suspend fun syncNow(mode: SyncMode = SyncMode.FULL): String {
+    /** Re-arm the next reminder alarm (and post reminders that just became due). Never throws. */
+    suspend fun refreshReminders() {
+        try {
+            app.taskdav.reminders.ReminderScheduler.processAndReschedule(appContext)
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun syncNow(mode: SyncMode = SyncMode.FULL, onlyIfChanged: Boolean = false): String {
+        try {
+            return syncNowInternal(mode, onlyIfChanged)
+        } finally {
+            refreshReminders()
+        }
+    }
+
+    private suspend fun syncNowInternal(mode: SyncMode, onlyIfChanged: Boolean): String {
         val parts = mutableListOf<String>()
         if (isCalDavMode()) {
-            parts += syncEngine.syncAll(mode).message
+            parts += syncEngine.syncAll(mode, onlyIfChanged).message
         }
         if (accountStore.phoneCalendarImportEnabled()) {
             val count = importPhoneCalendarEvents()
@@ -173,7 +259,7 @@ class TaskRepository(
         }
         if (parts.isEmpty()) {
             (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
-            return "Local-only mode — nothing to sync."
+            return FriendlyErrors.localOnlyNothingToSync()
         }
         val message = parts.joinToString(" · ")
         accountStore.setLastSync(System.currentTimeMillis(), message)
@@ -182,7 +268,7 @@ class TaskRepository(
     }
 
     suspend fun pushLocalChanges(): String {
-        if (!isCalDavMode()) return "Local-only mode — nothing to sync."
+        if (!isCalDavMode()) return FriendlyErrors.localOnlyNothingToSync()
         return syncEngine.syncAll(SyncMode.PUSH_ONLY).message
     }
 
@@ -193,12 +279,12 @@ class TaskRepository(
      */
     suspend fun tryPushLocalChanges(): PushOutcome {
         if (!isCalDavMode()) {
-            return PushOutcome(fullyUploaded = true, message = "Saved on this device.")
+            return PushOutcome(fullyUploaded = true, message = FriendlyErrors.savedOnDevice())
         }
         if (!hasUsableNetwork()) {
             return PushOutcome(
                 fullyUploaded = false,
-                message = "Saved on device. Will sync when online.",
+                message = FriendlyErrors.savedWillSync(),
             )
         }
         return try {
@@ -208,13 +294,13 @@ class TaskRepository(
                 fullyUploaded = pending == 0,
                 message = when {
                     pending == 0 -> result.message
-                    else -> "Saved on device. Will sync when online."
+                    else -> FriendlyErrors.savedWillSync()
                 },
             )
         } catch (_: Exception) {
             PushOutcome(
                 fullyUploaded = false,
-                message = "Saved on device. Will sync when online.",
+                message = FriendlyErrors.savedWillSync(),
             )
         }
     }
@@ -260,7 +346,7 @@ class TaskRepository(
             href = if (collectionChanged) null else existing?.href,
             etag = if (collectionChanged) null else existing?.etag,
             collectionId = state.collectionId,
-            summary = state.summary.trim().ifBlank { "Untitled" },
+            summary = state.summary.trim().ifBlank { FriendlyErrors.untitled() },
             description = state.description.trim().ifBlank { null },
             status = status,
             percentComplete = percent,
@@ -278,18 +364,24 @@ class TaskRepository(
             isCategory = state.isCategory,
             sortOrder = existing?.sortOrder
                 ?: nextSortOrder(state.parentUid?.takeIf { it.isNotBlank() }, state.collectionId),
+            reminderMinutes = state.reminderMinutes,
+            reminderSound = state.reminderSound,
+            rrule = state.rrule?.takeIf { it.isNotBlank() && state.dueMillis != null },
+            dependsOnUid = existing?.dependsOnUid,
             // Always rebuild ICS from structured fields on next push
             icsRaw = null,
             dirty = true,
             deleted = false,
             updatedAt = now,
         )
-        return if (existing == null) {
+        val savedId = if (existing == null) {
             db.tasks().upsert(entity)
         } else {
             db.tasks().upsert(entity.copy(id = existing.id))
             existing.id
         }
+        refreshReminders()
+        return savedId
     }
 
     /**
@@ -339,7 +431,8 @@ class TaskRepository(
                 updatedAt = now,
             )
         } else {
-            task.copy(
+            // Recurring task: jump to the next occurrence instead of closing it
+            advanceRecurring(task, now) ?: task.copy(
                 status = "COMPLETED",
                 percentComplete = 100,
                 completedMillis = now,
@@ -348,6 +441,114 @@ class TaskRepository(
             )
         }
         db.tasks().update(updated)
+        refreshReminders()
+        (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+    }
+
+    /**
+     * Next state of a recurring task after it was completed, or null when it does not repeat (any more).
+     * The due time keeps its local clock time across daylight-saving changes.
+     */
+    private fun advanceRecurring(task: TaskEntity, now: Long): TaskEntity? {
+        val rule = task.rrule?.takeIf { it.isNotBlank() } ?: return null
+        val due = task.dueMillis ?: return null
+        val remaining = EventRecurrence.afterConsumed(rule) ?: return null
+        val engineRule = rule.split(';').filterNot { it.startsWith("COUNT=", ignoreCase = true) }.joinToString(";")
+        val next = EventRecurrence.nextOccurrence(engineRule, due, maxOf(due, now)) ?: return null
+        val shift = next - due
+        return task.copy(
+            status = "NEEDS-ACTION",
+            percentComplete = 0,
+            completedMillis = null,
+            dueMillis = next,
+            dtStartMillis = task.dtStartMillis?.let { it + shift },
+            rrule = remaining,
+            icsRaw = null,
+            dirty = true,
+            updatedAt = now,
+        )
+    }
+
+    /** Adds a sub-task below [parent] (same list) and returns its id. */
+    suspend fun addSubtask(parent: TaskEntity, summary: String): Long {
+        val title = summary.trim()
+        require(title.isNotEmpty()) { "empty" }
+        val id = createOrUpdateTask(
+            TaskEditorState(
+                uid = IcalMapper.newUid(),
+                collectionId = parent.collectionId,
+                summary = title,
+                parentUid = parent.uid,
+            ),
+        )
+        notifyTaskChange()
+        return id
+    }
+
+    /** Sets (or clears with null) the task that has to be finished before [taskId]. */
+    suspend fun setDependsOn(taskId: Long, dependsOnUid: String?) {
+        val task = db.tasks().getById(taskId) ?: return
+        if (dependsOnUid == task.uid) return
+        db.tasks().update(
+            task.copy(
+                dependsOnUid = dependsOnUid?.takeIf { it.isNotBlank() },
+                icsRaw = null,
+                dirty = true,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        notifyTaskChange()
+    }
+
+    /** Moves a task below another task, or to the top level with null. */
+    suspend fun setParent(taskId: Long, parentUid: String?) {
+        val task = db.tasks().getById(taskId) ?: return
+        if (parentUid == task.uid) return
+        db.tasks().update(
+            task.copy(
+                parentUid = parentUid?.takeIf { it.isNotBlank() },
+                sortOrder = nextSortOrder(parentUid?.takeIf { it.isNotBlank() }, task.collectionId),
+                icsRaw = null,
+                dirty = true,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        notifyTaskChange()
+    }
+
+    private fun notifyTaskChange() {
+        (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
+    }
+
+    /** Moves the due date (and start date) of a task to a new day, keeping the clock time (09:00 if it had none). */
+    suspend fun postponeTask(taskId: Long, option: PostponeOption) {
+        val task = db.tasks().getById(taskId) ?: return
+        val zone = java.time.ZoneId.systemDefault()
+        val today = java.time.LocalDate.now(zone)
+        val target = when (option) {
+            PostponeOption.TOMORROW -> today.plusDays(1)
+            PostponeOption.WEEKEND -> today.with(java.time.temporal.TemporalAdjusters.nextOrSame(java.time.DayOfWeek.SATURDAY))
+                .let { if (it == today) it.plusDays(7) else it }
+            PostponeOption.NEXT_WEEK -> today.with(java.time.temporal.TemporalAdjusters.next(java.time.DayOfWeek.MONDAY))
+        }
+        val oldDue = task.dueMillis
+        val time = if (oldDue != null) {
+            java.time.Instant.ofEpochMilli(oldDue).atZone(zone).toLocalTime()
+        } else {
+            java.time.LocalTime.of(9, 0)
+        }
+        val newDue = target.atTime(time).atZone(zone).toInstant().toEpochMilli()
+        val shift = oldDue?.let { newDue - it } ?: 0L
+        db.tasks().update(
+            task.copy(
+                dueMillis = newDue,
+                dtStartMillis = task.dtStartMillis?.let { it + shift },
+                icsRaw = null,
+                dirty = true,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        refreshReminders()
         (appContext.applicationContext as? app.taskdav.TaskDavApp)?.notifyWidgetsChanged()
     }
 
@@ -393,6 +594,11 @@ class TaskRepository(
         val task = db.tasks().getById(taskId) ?: return
         if (task.isCategory) return
         val now = System.currentTimeMillis()
+        advanceRecurring(task, now)?.let {
+            db.tasks().update(it)
+            refreshReminders()
+            return
+        }
         db.tasks().update(
             task.copy(
                 status = "COMPLETED",
@@ -663,6 +869,19 @@ class TaskRepository(
         }
     }
 
+    /**
+     * Time-zone info for a series: new/edited recurring timed events follow the wall clock of the device
+     * (7:00 stays 7:00 in summer and winter, also when the time zone changes); a series with a fixed foreign
+     * zone from another client keeps that zone. Non-recurring events need none.
+     */
+    private fun tzFor(rrule: String?, allDay: Boolean, existing: EventEntity?): Pair<String?, Boolean> {
+        if (rrule.isNullOrBlank() || allDay) return null to false
+        val keepForeign = existing != null && !existing.floating &&
+            !existing.tzid.isNullOrBlank() && !existing.tzid.equals("UTC", true)
+        if (keepForeign) return existing?.tzid to false
+        return java.time.ZoneId.systemDefault().id to true
+    }
+
     suspend fun updateEvent(
         uid: String,
         summary: String,
@@ -673,6 +892,12 @@ class TaskRepository(
         rrule: String? = null,
         updateRrule: Boolean = false,
         collectionId: Long? = null,
+        allDay: Boolean? = null,
+        reminderMinutes: Int? = null,
+        reminderSound: Boolean = false,
+        updateReminder: Boolean = false,
+        attendees: String? = null,
+        updateAttendees: Boolean = false,
     ) {
         val existing = db.events().getByUid(uid) ?: throw IllegalStateException("Event missing")
         val targetCollectionId = collectionId?.takeIf { it > 0L } ?: existing.collectionId
@@ -684,7 +909,13 @@ class TaskRepository(
             description = description?.trim()?.ifBlank { null },
             dtStartMillis = startMillis,
             dtEndMillis = endMillis,
+            allDay = allDay ?: existing.allDay,
+            reminderMinutes = if (updateReminder) reminderMinutes else existing.reminderMinutes,
+            reminderSound = if (updateReminder) reminderSound else existing.reminderSound,
+            attendees = if (updateAttendees) attendees?.trim()?.ifBlank { null } else existing.attendees,
             rrule = if (updateRrule) rrule?.trim()?.ifBlank { null } else existing.rrule,
+            tzid = tzFor(if (updateRrule) rrule else existing.rrule, allDay ?: existing.allDay, existing).first,
+            floating = tzFor(if (updateRrule) rrule else existing.rrule, allDay ?: existing.allDay, existing).second,
             // Moving calendars forces a fresh upload URL on the next push.
             href = if (moved) null else existing.href,
             etag = if (moved) null else existing.etag,
@@ -694,6 +925,140 @@ class TaskRepository(
         )
         db.events().update(updated)
         mirrorEvent(updated)
+        refreshReminders()
+    }
+
+    // ------------------------------------------------------------ single occurrences of a series
+
+    private suspend fun saveSeries(event: EventEntity) {
+        val updated = event.copy(icsRaw = null, dirty = true, updatedAt = System.currentTimeMillis())
+        db.events().update(updated)
+        mirrorEvent(updated)
+        refreshReminders()
+    }
+
+    /** Changes only the occurrence that originally started at [rid]; the rest of the series stays as it is. */
+    suspend fun updateOccurrence(
+        uid: String,
+        rid: Long,
+        summary: String,
+        location: String?,
+        description: String?,
+        startMillis: Long,
+        endMillis: Long,
+    ) {
+        val existing = db.events().getByUid(uid) ?: throw IllegalStateException("Event missing")
+        val others = EventExceptions.parseOverrides(existing.overrides).filterNot { it.rid == rid }
+        val changed = EventOverride(
+            rid = rid,
+            summary = summary.trim().ifBlank { existing.summary },
+            description = description?.trim()?.ifBlank { null },
+            location = location?.trim()?.ifBlank { null },
+            startMillis = startMillis,
+            endMillis = endMillis,
+        )
+        saveSeries(
+            existing.copy(
+                overrides = EventExceptions.encodeOverrides(others + changed),
+                exdates = EventExceptions.encodeExdates(EventExceptions.parseExdates(existing.exdates) - rid),
+            ),
+        )
+    }
+
+    /** Cancels only the occurrence that originally started at [rid] (EXDATE). */
+    suspend fun deleteOccurrence(uid: String, rid: Long) {
+        val existing = db.events().getByUid(uid) ?: return
+        saveSeries(
+            existing.copy(
+                exdates = EventExceptions.encodeExdates(EventExceptions.parseExdates(existing.exdates) + rid),
+                overrides = EventExceptions.encodeOverrides(
+                    EventExceptions.parseOverrides(existing.overrides).filterNot { it.rid == rid },
+                ),
+            ),
+        )
+    }
+
+    /** Ends the series before the occurrence at [rid]; deletes it entirely when [rid] is its first occurrence. */
+    suspend fun deleteThisAndFollowing(uid: String, rid: Long) {
+        val existing = db.events().getByUid(uid) ?: return
+        val start = existing.dtStartMillis
+        val rule = existing.rrule
+        if (start == null || rule.isNullOrBlank() || rid <= start) {
+            deleteEvent(existing.id)
+            return
+        }
+        saveSeries(truncatedBefore(existing, rid))
+    }
+
+    private fun truncatedBefore(existing: EventEntity, rid: Long): EventEntity = existing.copy(
+        rrule = EventExceptions.endBefore(existing.rrule.orEmpty(), rid, existing.allDay),
+        exdates = EventExceptions.encodeExdates(EventExceptions.parseExdates(existing.exdates).filter { it < rid }),
+        overrides = EventExceptions.encodeOverrides(EventExceptions.parseOverrides(existing.overrides).filter { it.rid < rid }),
+    )
+
+    /**
+     * "This and following": the existing series ends before [rid] and a new series, with the edited content,
+     * starts at [startMillis]. [rrule] null keeps the old rule. Returns the uid of the new series.
+     */
+    suspend fun splitSeries(
+        uid: String,
+        rid: Long,
+        summary: String,
+        startMillis: Long,
+        endMillis: Long,
+        location: String?,
+        description: String?,
+        rrule: String?,
+        collectionId: Long,
+        allDay: Boolean,
+        reminderMinutes: Int?,
+        reminderSound: Boolean,
+        attendees: String?,
+    ): String {
+        val existing = db.events().getByUid(uid) ?: throw IllegalStateException("Event missing")
+        val oldRule = existing.rrule.orEmpty()
+        val seed = existing.dtStartMillis ?: rid
+        // COUNT rules: the new part only gets the occurrences that were still left
+        var newRule = rrule?.trim()?.ifBlank { null } ?: oldRule
+        if (rrule.isNullOrBlank()) {
+            val total = EventExceptions.countOf(oldRule)
+            if (total != null) {
+                val seedZone = EventRecurrence.zoneFor(existing.tzid)
+                val target = if (existing.floating) java.time.ZoneId.systemDefault() else seedZone
+                val before = EventRecurrence.occurrences(
+                    oldRule.split(';').filterNot { it.startsWith("COUNT=", true) }.joinToString(";"),
+                    seed, existing.allDay, seedZone, target, seed, rid - 1,
+                ).count { it < rid }
+                newRule = EventExceptions.withCount(oldRule, (total - before).coerceAtLeast(1))
+            }
+        }
+        val uidNew = createEvent(
+            collectionId = collectionId,
+            summary = summary,
+            startMillis = startMillis,
+            endMillis = endMillis,
+            location = location,
+            description = description,
+            rrule = newRule,
+            allDay = allDay,
+            reminderMinutes = reminderMinutes,
+            reminderSound = reminderSound,
+            attendees = attendees,
+        )
+        // Exceptions of the later part move along, as long as the start time of the series did not change
+        if (startMillis == rid) {
+            val created = db.events().getByUid(uidNew)
+            if (created != null) {
+                db.events().update(
+                    created.copy(
+                        exdates = EventExceptions.encodeExdates(EventExceptions.parseExdates(existing.exdates).filter { it >= rid }),
+                        overrides = EventExceptions.encodeOverrides(EventExceptions.parseOverrides(existing.overrides).filter { it.rid >= rid }),
+                    ),
+                )
+            }
+        }
+        saveSeries(truncatedBefore(existing, rid))
+        return uidNew
     }
 
     suspend fun createEvent(
@@ -704,6 +1069,10 @@ class TaskRepository(
         location: String? = null,
         description: String? = null,
         rrule: String? = null,
+        allDay: Boolean = false,
+        reminderMinutes: Int? = null,
+        reminderSound: Boolean = false,
+        attendees: String? = null,
     ): String {
         val uid = IcalMapper.newUid()
         val entity = EventEntity(
@@ -711,13 +1080,18 @@ class TaskRepository(
             href = null,
             etag = null,
             collectionId = collectionId,
-            summary = summary.trim().ifBlank { "Untitled" },
+            summary = summary.trim().ifBlank { FriendlyErrors.untitled() },
             description = description?.trim()?.ifBlank { null },
             location = location?.trim()?.ifBlank { null },
             dtStartMillis = startMillis,
             dtEndMillis = endMillis,
-            allDay = false,
+            allDay = allDay,
             rrule = rrule?.trim()?.ifBlank { null },
+            tzid = tzFor(rrule, allDay, null).first,
+            floating = tzFor(rrule, allDay, null).second,
+            reminderMinutes = reminderMinutes,
+            reminderSound = reminderSound,
+            attendees = attendees?.trim()?.ifBlank { null },
             icsRaw = null,
             dirty = true,
             deleted = false,
@@ -725,6 +1099,7 @@ class TaskRepository(
         val id = db.events().upsert(entity)
         val stored = entity.copy(id = id)
         mirrorEvent(stored)
+        refreshReminders()
         return uid
     }
 
@@ -764,18 +1139,43 @@ class TaskRepository(
             ?: db.notes().getByUid(uid)
         val now = System.currentTimeMillis()
         val collectionChanged = existing != null && existing.collectionId != collectionId
+        if (collectionChanged && existing != null && !existing.href.isNullOrBlank()) {
+            // Leave a tombstone so the next sync deletes the copy in the old collection.
+            db.notes().upsert(
+                existing.copy(
+                    id = 0,
+                    uid = "${existing.uid}#moved-$now",
+                    deleted = true,
+                    dirty = true,
+                    updatedAt = now,
+                ),
+            )
+        }
+        val newSummary = summary.trim().ifBlank { FriendlyErrors.untitled() }
+        val newDescription = description.trim().ifBlank { null }
+        val newCategories = categories?.trim()?.ifBlank { null }
+        val newUid = existing?.uid ?: uid
         val entity = app.taskdav.data.NoteEntity(
             id = existing?.id ?: 0,
-            uid = existing?.uid ?: uid,
+            uid = newUid,
             href = if (collectionChanged) null else existing?.href,
             etag = if (collectionChanged) null else existing?.etag,
             collectionId = collectionId,
-            summary = summary.trim().ifBlank { "Untitled" },
-            description = description.trim().ifBlank { null },
+            summary = newSummary,
+            description = newDescription,
             dtStartMillis = existing?.dtStartMillis ?: now,
-            categories = categories?.trim()?.ifBlank { null },
-            // Drop stale ICS so sync always rebuilds from current fields (incl. details)
-            icsRaw = null,
+            categories = newCategories,
+            // Rebuild ICS from current fields, keeping server extension properties (favorite flag)
+            icsRaw = existing?.icsRaw?.let { oldIcs ->
+                app.taskdav.caldav.IcalMapper.buildNoteIcs(
+                    uid = newUid,
+                    summary = newSummary,
+                    description = newDescription,
+                    dtStartMillis = null,
+                    categories = newCategories,
+                    preserveFromIcs = oldIcs,
+                )
+            },
             dirty = true,
             deleted = false,
             updatedAt = now,
@@ -798,4 +1198,74 @@ class TaskRepository(
             )
         }
     }
+
+    /**
+     * Turns a note into a task or an event (same title, text and tag) and removes the note.
+     * [noteId] may be null for a note that was never saved.
+     */
+    suspend fun convertNote(
+        noteId: Long?,
+        summary: String,
+        description: String,
+        categories: String?,
+        noteCollectionId: Long,
+        toEvent: Boolean,
+    ) {
+        val accountId = db.collections().getById(noteCollectionId)?.accountId
+        if (toEvent) {
+            val cols = db.collections().getEnabled()
+                .filter { it.supportsVevent && !it.href.startsWith(PHONE_COLLECTION_HREF) }
+            val col = cols.firstOrNull { it.accountId == accountId } ?: cols.firstOrNull()
+                ?: throw IllegalStateException("No calendar available for events")
+            val hour = 60 * 60 * 1000L
+            val start = (System.currentTimeMillis() / hour + 1) * hour
+            val text = buildString {
+                append(description.trim())
+                val tag = parseCategoriesForConvert(categories)
+                if (tag.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(tag.joinToString(" ") { "#$it" })
+                }
+            }
+            createEvent(
+                collectionId = col.id,
+                summary = summary,
+                startMillis = start,
+                endMillis = start + hour,
+                description = text.ifBlank { null },
+            )
+        } else {
+            val cols = db.collections().getEnabledTodoCollections()
+                .filter { !it.href.startsWith(PHONE_COLLECTION_HREF) }
+            val col = cols.firstOrNull { it.accountId == accountId } ?: cols.firstOrNull()
+                ?: throw IllegalStateException("No task list available for tasks")
+            createOrUpdateTask(
+                TaskEditorState(
+                    uid = IcalMapper.newUid(),
+                    collectionId = col.id,
+                    summary = summary,
+                    description = description,
+                    categories = categories,
+                ),
+            )
+        }
+        if (noteId != null) deleteNote(noteId)
+    }
+
+    private fun parseCategoriesForConvert(raw: String?): List<String> =
+        raw?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
 }
+
+/** Quick "move to" choices for the swipe action in the task list. */
+enum class PostponeOption { TOMORROW, WEEKEND, NEXT_WEEK }
+
+enum class SearchKind { TASK, EVENT, NOTE }
+
+data class SearchHit(
+    val kind: SearchKind,
+    val id: Long,
+    val title: String,
+    val detail: String?,
+    val atMillis: Long?,
+    val done: Boolean,
+)

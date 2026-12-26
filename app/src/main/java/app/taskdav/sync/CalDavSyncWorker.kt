@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.taskdav.TaskDavApp
+import app.taskdav.data.SyncSettings
 import java.util.concurrent.TimeUnit
 
 class CalDavSyncWorker(
@@ -20,10 +21,11 @@ class CalDavSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as TaskDavApp
         return try {
+            runCatching { app.refreshFeeds() }
             if (!app.repository.isCalDavMode() || !app.repository.accountConfigured()) {
                 return Result.success()
             }
-            app.repository.syncNow()
+            app.repository.syncNow(onlyIfChanged = true)
             app.notifyWidgetsChanged()
             Result.success()
         } catch (e: Exception) {
@@ -39,16 +41,27 @@ class CalDavSyncWorker(
         const val UNIQUE_PERIODIC = "taskdav_periodic_sync"
         const val UNIQUE_ONCE = "taskdav_once_sync"
 
+        private fun constraints(context: Context): Constraints {
+            val wifiOnly = SyncSettings(context).wifiOnly()
+            return Constraints.Builder()
+                .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
+        }
+
+        /** (Re)schedules the periodic sync from the saved interval / Wi-Fi settings. */
         fun enqueuePeriodic(context: Context) {
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
+            val minutes = SyncSettings(context).intervalMinutes()
+            val wm = WorkManager.getInstance(context)
+            if (minutes <= 0) {
+                wm.cancelUniqueWork(UNIQUE_PERIODIC)
+                return
+            }
+            val request = PeriodicWorkRequestBuilder<CalDavSyncWorker>(minutes.toLong(), TimeUnit.MINUTES)
+                .setConstraints(constraints(context))
                 .build()
-            val request = PeriodicWorkRequestBuilder<CalDavSyncWorker>(15, TimeUnit.MINUTES)
-                .setConstraints(constraints)
-                .build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            wm.enqueueUniquePeriodicWork(
                 UNIQUE_PERIODIC,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request,
             )
         }
@@ -56,11 +69,8 @@ class CalDavSyncWorker(
         fun enqueueNow(context: Context) {
             val app = context.applicationContext
             if (app is TaskDavApp && !app.repository.isCalDavMode()) return
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build()
             val request = OneTimeWorkRequestBuilder<CalDavSyncWorker>()
-                .setConstraints(constraints)
+                .setConstraints(constraints(context))
                 .build()
             // APPEND_OR_REPLACE: don't cancel an in-flight sync (REPLACE could drop a push)
             WorkManager.getInstance(context).enqueueUniqueWork(

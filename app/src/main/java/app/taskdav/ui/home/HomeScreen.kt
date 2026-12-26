@@ -14,7 +14,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -35,6 +39,7 @@ import app.taskdav.ui.common.EmptyLine
 import app.taskdav.ui.common.PeekCard
 import app.taskdav.ui.common.PulseChip
 import app.taskdav.ui.common.SectionLabel
+import app.taskdav.ui.theme.TypeColors
 import app.taskdav.ui.theme.collectionColorOrDefault
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -49,6 +54,7 @@ fun HomeScreen(
     onSeeAllTasks: () -> Unit,
     onSeeAllNotes: () -> Unit,
     onSeeCalendar: () -> Unit,
+    onSearch: () -> Unit = {},
 ) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -60,7 +66,7 @@ fun HomeScreen(
     val thisWeekPeeks = remember(ui.thisWeekEvents, ui.thisWeekTasks) {
         (ui.thisWeekEvents + ui.thisWeekTasks).take(10)
     }
-    val dateLabel = remember {
+    val dateLabel = remember(Locale.getDefault()) {
         SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date())
     }
     val greeting = remember {
@@ -87,6 +93,8 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = DockScrollPadding,
         ) {
+            item { QuickCaptureBar() }
+
             item {
                 Row(
                     modifier = Modifier
@@ -107,11 +115,19 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        statsLine,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            statsLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        IconButton(onClick = onSearch) {
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = stringResource(R.string.search_title),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -159,7 +175,7 @@ fun HomeScreen(
                         meta = item.subtitle,
                         trailing = item.atMillis?.let { DateFormats.date(context, it) },
                         onClick = { onOpenTask(item.id) },
-                        accent = collectionColorOrDefault(item.colorArgb),
+                        accent = TypeColors.task,
                         emphasis = true,
                     )
                 }
@@ -180,12 +196,13 @@ fun HomeScreen(
                     DenseAgendaRow(
                         title = item.title,
                         meta = listOfNotNull(
+                            app.taskdav.domain.AttendeeFormat.withLine(context, item.attendees),
                             stringResource(R.string.home_meta_event),
                             item.subtitle,
                         ).joinToString(" · "),
                         trailing = eventTimeLabel(item),
                         onClick = onSeeCalendar,
-                        accent = collectionColorOrDefault(item.colorArgb),
+                        accent = collectionColorOrDefault(item.colorArgb, TypeColors.event),
                     )
                 }
                 items(ui.dueToday, key = { "td-${it.id}" }) { item ->
@@ -198,7 +215,7 @@ fun HomeScreen(
                         trailing = item.atMillis?.let { DateFormats.time(context, it) }
                             ?: stringResource(R.string.home_trailing_due),
                         onClick = { onOpenTask(item.id) },
-                        accent = collectionColorOrDefault(item.colorArgb),
+                        accent = TypeColors.task,
                     )
                 }
             }
@@ -230,6 +247,7 @@ fun HomeScreen(
                         thisWeekPeeks.forEach { item ->
                             PeekCard(
                                 title = item.title,
+                                extra = app.taskdav.domain.AttendeeFormat.withLine(context, item.attendees),
                                 meta = item.atMillis?.let { DateFormats.date(context, it) }
                                     ?: item.subtitle,
                                 onClick = {
@@ -239,7 +257,7 @@ fun HomeScreen(
                                         HomeItemKind.EVENT -> onSeeCalendar()
                                     }
                                 },
-                                accent = collectionColorOrDefault(item.colorArgb),
+                                accent = homeAccent(item),
                             )
                         }
                     }
@@ -271,6 +289,7 @@ fun HomeScreen(
                         comingUpPeeks.forEach { item ->
                             PeekCard(
                                 title = item.title,
+                                extra = app.taskdav.domain.AttendeeFormat.withLine(context, item.attendees),
                                 meta = item.atMillis?.let { DateFormats.date(context, it) }
                                     ?: item.subtitle,
                                 onClick = {
@@ -280,7 +299,7 @@ fun HomeScreen(
                                         HomeItemKind.EVENT -> onSeeCalendar()
                                     }
                                 },
-                                accent = collectionColorOrDefault(item.colorArgb),
+                                accent = homeAccent(item),
                             )
                         }
                     }
@@ -309,7 +328,7 @@ fun HomeScreen(
                         meta = item.subtitle,
                         trailing = item.atMillis?.let { DateFormats.date(context, it) },
                         onClick = { onOpenNote(item.id) },
-                        accent = collectionColorOrDefault(item.colorArgb),
+                        accent = TypeColors.note,
                     )
                 }
             }
@@ -326,4 +345,12 @@ private fun eventTimeLabel(item: HomeAgendaItem): String {
     } else {
         DateFormats.time(context, start)
     }
+}
+
+
+/** Tasks and notes use the palette colour of their type; events keep their calendar's colour. */
+private fun homeAccent(item: HomeAgendaItem): androidx.compose.ui.graphics.Color = when (item.kind) {
+    HomeItemKind.TASK -> TypeColors.task
+    HomeItemKind.NOTE -> TypeColors.note
+    HomeItemKind.EVENT -> collectionColorOrDefault(item.colorArgb, TypeColors.event)
 }

@@ -28,6 +28,8 @@ object WidgetUpdater {
             LockAgendaCalendarWidget().updateAll(appContext)
             TasksWidget().updateAll(appContext)
             NotesWidget().updateAll(appContext)
+            QuickCaptureWidget().updateAll(appContext)
+            NavWidget().updateAll(appContext)
         }
     }
 }

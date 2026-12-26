@@ -18,6 +18,7 @@ import app.taskdav.data.LocaleHelper
 import app.taskdav.data.OnboardingStore
 import app.taskdav.data.SyncBackend
 import app.taskdav.data.TaskDavDatabase
+import app.taskdav.domain.HolidayDates
 import app.taskdav.domain.TaskRepository
 import app.taskdav.sync.CalDavSyncWorker
 import app.taskdav.sync.PhoneCalendarImportWorker
@@ -34,11 +35,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class WidgetNavigation(
     val tab: String,
     val taskId: Long? = null,
     val noteId: Long? = null,
+    val newKind: String? = null,
 )
 
 class TaskDavApp : Application() {
@@ -66,6 +69,37 @@ class TaskDavApp : Application() {
     private val _isOnline = MutableStateFlow(false)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
+    /** null = unknown/not checked yet, true = CalDAV server answered, false = unreachable. */
+    private val _serverReachable = MutableStateFlow<Boolean?>(null)
+    val serverReachable: StateFlow<Boolean?> = _serverReachable.asStateFlow()
+
+    private val reachabilityClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun markServerUnreachable() { _serverReachable.value = false }
+
+    /** Light-weight check: any HTTP answer from the server (even 401) means it is reachable. No credentials are sent. */
+    suspend fun checkServerReachable() {
+        val creds = accountStore.load()
+        if (!accountStore.isCalDavMode() || creds == null) {
+            _serverReachable.value = null
+            return
+        }
+        _serverReachable.value = withContext(Dispatchers.IO) {
+            try {
+                val request = okhttp3.Request.Builder().url(creds.baseUrl).method("OPTIONS", null).build()
+                reachabilityClient.newCall(request).execute().use { true }
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
     private val _pendingEventCompose = MutableSharedFlow<PendingEventCompose>(
         replay = 0,
         extraBufferCapacity = 8,
@@ -77,6 +111,9 @@ class TaskDavApp : Application() {
 
     private val _navigateToCalendar = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
     val navigateToCalendar: SharedFlow<Unit> = _navigateToCalendar.asSharedFlow()
+
+    /** A day (start-of-day millis) the calendar should jump to, set by global search. */
+    val calendarJumpDay = MutableStateFlow<Long?>(null)
 
     private val _widgetNavigation = MutableSharedFlow<WidgetNavigation>(extraBufferCapacity = 8)
     val widgetNavigation: SharedFlow<WidgetNavigation> = _widgetNavigation.asSharedFlow()
@@ -105,6 +142,13 @@ class TaskDavApp : Application() {
         }
     }
 
+    /** Birthdays and URL subscriptions: each refreshes itself at most once a day. */
+    suspend fun refreshFeeds() {
+        runCatching { app.taskdav.domain.HolidayService.renameAll(this) }
+        app.taskdav.domain.BirthdayService.refreshIfDue(this)
+        app.taskdav.domain.SubscriptionService.refreshIfDue(this)
+    }
+
     fun notifyWidgetsChanged() {
         WidgetUpdater.updateAll(this)
     }
@@ -128,12 +172,39 @@ class TaskDavApp : Application() {
         return true
     }
 
+    /** Text shared from another app, waiting for the user to pick what it becomes. */
+    val pendingShare = kotlinx.coroutines.flow.MutableStateFlow<app.taskdav.domain.SharedText?>(null)
+
+    /** Set by the navigation widget's first button: show the quick add dialog. */
+    val showQuickAdd = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    fun consumeQuickAddIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(WidgetIntents.EXTRA_QUICK_ADD, false) == true) {
+            showQuickAdd.value = true
+            intent.removeExtra(WidgetIntents.EXTRA_QUICK_ADD)
+        }
+    }
+
+    /** Reads text sent via the share sheet or "process text"; returns true when there was some. */
+    fun consumeShareIntent(intent: Intent?): Boolean {
+        val i = intent ?: return false
+        val text = when (i.action) {
+            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_PROCESS_TEXT -> i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            else -> null
+        }?.trim().orEmpty()
+        if (text.isEmpty()) return false
+        pendingShare.value = app.taskdav.domain.SharedText.from(i.getStringExtra(Intent.EXTRA_SUBJECT), text)
+        return true
+    }
+
     /** Parse widget extras without enqueueing (cold start). */
     fun parseWidgetIntent(intent: Intent?): WidgetNavigation? {
         val tab = intent?.getStringExtra(WidgetIntents.EXTRA_NAV_TAB) ?: return null
         val taskId = intent.getLongExtra(WidgetIntents.EXTRA_TASK_ID, -1L).takeIf { it >= 0 }
         val noteId = intent.getLongExtra(WidgetIntents.EXTRA_NOTE_ID, -1L).takeIf { it >= 0 }
-        return WidgetNavigation(tab = tab, taskId = taskId, noteId = noteId)
+        val newKind = intent.getStringExtra(WidgetIntents.EXTRA_NEW_KIND)
+        return WidgetNavigation(tab = tab, taskId = taskId, noteId = noteId, newKind = newKind)
     }
 
     /** Enqueue widget navigation for an already-running activity (warm start). */
@@ -144,6 +215,9 @@ class TaskDavApp : Application() {
     override fun onCreate() {
         super.onCreate()
         LocaleHelper.applyStored(this)
+        // Dates, weekday names and plain-language errors read Locale.getDefault(): keep it on the app language
+        java.util.Locale.setDefault(LocaleHelper.localeOf(this))
+        app.taskdav.caldav.SyncLog.init(this)
         database = TaskDavDatabase.get(this)
         accountStore = AccountStore(this)
         appearanceStore = AppearanceStore(this)
@@ -179,6 +253,12 @@ class TaskDavApp : Application() {
             PhoneCalendarImportWorker.enqueuePeriodic(this)
             PhoneCalendarImportWorker.enqueueNow(this)
         }
+        registerWidgetRefreshOnScreenOn()
+        app.taskdav.reminders.ReminderScheduler.ensureChannels(this)
+        appScope.launch { HolidayDates.reload(database) }
+        appScope.launch { repository.refreshReminders() }
+        appScope.launch { runCatching { refreshFeeds() } }
+        appScope.launch { runCatching { app.taskdav.sync.AutoBackup.ensure(this@TaskDavApp) } }
         registerReconnectSync()
         observeSeedForWidgets()
     }
@@ -194,6 +274,29 @@ class TaskDavApp : Application() {
     }
 
     /** When connectivity returns, push any dirty local edits and pull updates. */
+    /**
+     * Rebuild the widgets whenever the screen turns on / the phone is unlocked, so every list starts at the top
+     * with the nearest entries (and finished entries drop out). Best effort while the app process is alive.
+     */
+    private fun registerWidgetRefreshOnScreenOn() {
+        var last = 0L
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val now = System.currentTimeMillis()
+                if (now - last < 3_000L) return
+                last = now
+                notifyWidgetsChanged()
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
     private fun registerReconnectSync() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         fun refreshOnline(caps: NetworkCapabilities? = cm.getNetworkCapabilities(cm.activeNetwork)) {

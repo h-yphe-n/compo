@@ -73,7 +73,6 @@ class LockAgendaCalendarWidget : GlanceAppWidget() {
 
     companion object {
         val RangePrefKey = stringPreferencesKey("lock_agenda_range")
-        const val MaxEvents = 4
 
         fun rangeFromPrefs(prefs: Preferences): AgendaRange =
             if (prefs[RangePrefKey] == "month") AgendaRange.MONTH else AgendaRange.WEEK
@@ -87,7 +86,8 @@ private fun LockAgendaContent(
     model: AgendaWidgetModel,
     openCalendar: androidx.glance.action.Action,
 ) {
-    val events = model.events.take(LockAgendaCalendarWidget.MaxEvents)
+    // All events of the range; the list scrolls, nearest event first.
+    val events = model.events
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
@@ -178,12 +178,20 @@ private fun LockAgendaContent(
                             modifier = GlanceModifier.width(72.dp),
                         )
                         Spacer(modifier = GlanceModifier.width(4.dp))
-                        Text(
-                            text = event.title,
-                            style = TextStyle(color = colors.onSurface, fontSize = 12.sp),
-                            maxLines = 1,
-                            modifier = GlanceModifier.defaultWeight(),
-                        )
+                        Column(modifier = GlanceModifier.defaultWeight()) {
+                            Text(
+                                text = event.title,
+                                style = TextStyle(color = colors.onSurface, fontSize = 12.sp),
+                                maxLines = 1,
+                            )
+                            event.with?.let { withText ->
+                                Text(
+                                    text = withText,
+                                    style = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }

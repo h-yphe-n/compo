@@ -11,8 +11,10 @@ import java.util.Locale
 enum class LanguagePreference(val id: String, val tag: String) {
     SYSTEM("system", ""),
     ENGLISH("en", "en"),
+    FRENCH("fr", "fr"),
     SPANISH("es", "es"),
     ITALIAN("it", "it"),
+    GERMAN("de", "de"),
     ;
 
     companion object {

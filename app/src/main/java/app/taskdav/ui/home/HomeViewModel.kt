@@ -34,6 +34,8 @@ data class HomeAgendaItem(
     val subtitle: String? = null,
     /** Collection accent ARGB, when known. */
     val colorArgb: Int? = null,
+    /** Raw attendees ("name<TAB>email" lines) of an event; shown as "With x, y". */
+    val attendees: String? = null,
 )
 
 enum class HomeItemKind { EVENT, TASK, NOTE }
@@ -101,6 +103,7 @@ class HomeViewModel(
             allDay = allDay,
             subtitle = location?.takeIf { it.isNotBlank() },
             colorArgb = colors[collectionId],
+            attendees = attendees,
         )
 
         val overdueTasks = open.filter { due ->

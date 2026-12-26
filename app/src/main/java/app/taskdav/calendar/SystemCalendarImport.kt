@@ -157,7 +157,7 @@ class SystemCalendarImport(
                     systemEventId = systemId,
                     calendarId = calendarId,
                     uid = uid,
-                    summary = cursor.getString(titleIdx)?.trim().orEmpty().ifBlank { "Untitled" },
+                    summary = cursor.getString(titleIdx)?.trim().orEmpty().ifBlank { app.taskdav.caldav.FriendlyErrors.untitled() },
                     description = cursor.getString(descIdx)?.trim()?.ifBlank { null },
                     location = cursor.getString(locIdx)?.trim()?.ifBlank { null },
                     dtStartMillis = start,

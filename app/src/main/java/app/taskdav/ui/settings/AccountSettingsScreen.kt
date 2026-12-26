@@ -316,6 +316,9 @@ fun AccountSettingsScreen(
                         Text(stringResource(R.string.syncing_collections))
                     }
                 }
+                if (state.discovered) {
+                    SyncOptionsSection()
+                }
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))

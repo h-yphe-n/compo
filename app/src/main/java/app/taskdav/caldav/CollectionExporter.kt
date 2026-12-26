@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import app.taskdav.data.CollectionEntity
+import app.taskdav.domain.EventExceptions
 import app.taskdav.data.TaskDavDatabase
 import java.io.File
 
@@ -51,6 +52,10 @@ class CollectionExporter(
                         existingRaw = null,
                         isCategory = task.isCategory,
                         sortOrder = task.sortOrder,
+                        reminderMinutes = task.reminderMinutes,
+                        reminderSound = task.reminderSound,
+                        rrule = task.rrule,
+                        dependsOnUid = task.dependsOnUid,
                     ),
                     "VTODO",
                 )
@@ -73,6 +78,13 @@ class CollectionExporter(
                         dtEndMillis = end,
                         allDay = event.allDay,
                         rrule = event.rrule,
+                        reminderMinutes = event.reminderMinutes,
+                        reminderSound = event.reminderSound,
+                        attendees = event.attendees,
+                        tzid = event.tzid,
+                        floating = event.floating,
+                        exdates = EventExceptions.parseExdates(event.exdates).toList(),
+                        overrides = EventExceptions.parseOverrides(event.overrides),
                     ),
                     "VEVENT",
                 )
@@ -128,7 +140,7 @@ class CollectionExporter(
         val begin = "BEGIN:$name"
         val end = "END:$name"
         val startIdx = ics.indexOf(begin, ignoreCase = true)
-        val endIdx = ics.indexOf(end, ignoreCase = true)
+        val endIdx = ics.lastIndexOf(end, ignoreCase = true)
         if (startIdx < 0 || endIdx < 0) return null
         return ics.substring(startIdx, endIdx + end.length).trim()
     }

@@ -12,11 +12,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import app.taskdav.R
 import app.taskdav.ui.common.CompactHeader
 import app.taskdav.ui.common.DockScrollPadding
+import app.taskdav.ui.common.SectionLabel
 import app.taskdav.ui.common.SettingsGlyph
 
 @Composable
@@ -40,8 +46,14 @@ fun SettingsHubScreen(
     onSyncing: () -> Unit,
     onAppearance: () -> Unit,
     onExport: () -> Unit,
+    onHolidays: () -> Unit = {},
     onPrivacy: () -> Unit,
     onCredits: () -> Unit,
+    onDefaults: () -> Unit = {},
+    onSources: () -> Unit = {},
+    onTemplates: () -> Unit = {},
+    onBackup: () -> Unit = {},
+    onSyncLog: () -> Unit = {},
     onBack: (() -> Unit)? = null,
 ) {
     Scaffold(
@@ -71,6 +83,8 @@ fun SettingsHubScreen(
                     )
                 }
             }
+
+            item { SectionLabel(stringResource(R.string.settings_group_account)) }
             item {
                 SettingsHubItem(
                     stringResource(R.string.settings_syncing),
@@ -79,12 +93,66 @@ fun SettingsHubScreen(
                     onSyncing,
                 )
             }
+
+            item { SectionLabel(stringResource(R.string.settings_group_planning)) }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_defaults),
+                    stringResource(R.string.settings_defaults_sub),
+                    Icons.Default.Tune,
+                    onDefaults,
+                )
+            }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_sources),
+                    stringResource(R.string.settings_sources_sub),
+                    Icons.Default.CalendarMonth,
+                    onSources,
+                )
+            }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_holidays),
+                    stringResource(R.string.settings_holidays_sub),
+                    Icons.Default.Event,
+                    onHolidays,
+                )
+            }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_templates),
+                    stringResource(R.string.settings_templates_sub),
+                    Icons.Default.ContentCopy,
+                    onTemplates,
+                )
+            }
+
+            item { SectionLabel(stringResource(R.string.settings_group_app)) }
             item {
                 SettingsHubItem(
                     stringResource(R.string.settings_appearance),
                     stringResource(R.string.settings_appearance_sub),
                     Icons.Default.Palette,
                     onAppearance,
+                )
+            }
+
+            item { SectionLabel(stringResource(R.string.settings_group_data)) }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_backup),
+                    stringResource(R.string.settings_backup_sub),
+                    Icons.Default.Backup,
+                    onBackup,
+                )
+            }
+            item {
+                SettingsHubItem(
+                    stringResource(R.string.settings_synclog),
+                    stringResource(R.string.settings_synclog_sub),
+                    Icons.Default.Sync,
+                    onSyncLog,
                 )
             }
             item {
@@ -95,12 +163,8 @@ fun SettingsHubScreen(
                     onExport,
                 )
             }
-            item {
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                )
-            }
+
+            item { SectionLabel(stringResource(R.string.settings_group_about)) }
             item {
                 SettingsHubItem(
                     stringResource(R.string.settings_privacy),

@@ -42,6 +42,12 @@ interface CollectionDao {
     @Query("UPDATE collections SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
 
+    @Query("UPDATE collections SET colorArgb = :argb, colorLocked = 1 WHERE id = :id")
+    suspend fun setColor(id: Long, argb: Int)
+
+    @Query("UPDATE collections SET colorLocked = 0 WHERE id = :id")
+    suspend fun unlockColor(id: Long)
+
     @Query("DELETE FROM collections")
     suspend fun deleteAll()
 
@@ -186,6 +192,9 @@ interface NoteDao {
 
     @Query("SELECT * FROM notes WHERE deleted = 0 ORDER BY updatedAt DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes WHERE deleted = 0")
+    suspend fun getActive(): List<NoteEntity>
 
     @Query("SELECT * FROM notes WHERE id = :id")
     suspend fun getById(id: Long): NoteEntity?

@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -24,10 +27,14 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -45,10 +52,13 @@ fun CalendarViewPickerDialog(
     onSelect: (CalendarViewMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // In landscape the list is taller than the screen: keep title and Close fixed, scroll the entries
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp * 0.92f).dp
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxDialogHeight)
                 .clip(RoundedCornerShape(28.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .padding(20.dp),
@@ -59,6 +69,12 @@ fun CalendarViewPickerDialog(
                 style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.padding(bottom = 8.dp),
             )
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
             CalendarViewMode.entries.forEach { mode ->
                 val isSelected = mode == selected
                 Row(
@@ -92,6 +108,7 @@ fun CalendarViewPickerDialog(
                     )
                 }
             }
+            }
             TextButton(
                 onClick = onDismiss,
                 modifier = Modifier.align(Alignment.End),
@@ -108,6 +125,7 @@ private fun calendarViewModeLabel(mode: CalendarViewMode): String = when (mode) 
     CalendarViewMode.WEEKLY -> stringResource(R.string.calendar_view_weekly)
     CalendarViewMode.MONTHLY -> stringResource(R.string.calendar_view_monthly)
     CalendarViewMode.MONTHLY_AND_DAILY -> stringResource(R.string.calendar_view_monthly_daily)
+    CalendarViewMode.GOOGLE_MONTH -> stringResource(R.string.calendar_view_google_month)
     CalendarViewMode.YEARLY -> stringResource(R.string.calendar_view_yearly)
     CalendarViewMode.EVENT_LIST -> stringResource(R.string.calendar_view_event_list)
 }
@@ -118,7 +136,9 @@ fun YearHeader(
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onToday: () -> Unit,
+    onPickYear: (Int) -> Unit = {},
 ) {
+    var showPicker by remember { mutableStateOf(false) }
     val thisYear = remember { Calendar.getInstance().get(Calendar.YEAR) }
     Row(
         modifier = Modifier
@@ -140,6 +160,7 @@ fun YearHeader(
                 year.toString(),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { showPicker = true }.padding(horizontal = 12.dp, vertical = 6.dp),
             )
             if (year != thisYear) {
                 TextButton(onClick = onToday) { Text(stringResource(R.string.today)) }
@@ -151,6 +172,18 @@ fun YearHeader(
                 contentDescription = stringResource(R.string.calendar_cd_next_year),
             )
         }
+    }
+    if (showPicker) {
+        MonthYearPickerDialog(
+            initialYear = year,
+            initialMonth = -1,
+            showMonths = false,
+            onPick = { picked, _ ->
+                showPicker = false
+                onPickYear(picked)
+            },
+            onDismiss = { showPicker = false },
+        )
     }
 }
 
@@ -204,7 +237,7 @@ private fun MiniMonth(
     onSelectMonth: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val monthName = remember(year, monthIndex) {
+    val monthName = remember(year, monthIndex, Locale.getDefault()) {
         val cal = Calendar.getInstance().apply {
             set(Calendar.YEAR, year)
             set(Calendar.MONTH, monthIndex)
@@ -231,7 +264,7 @@ private fun MiniMonth(
                 week.forEach { cell ->
                     val isToday = cell.dayStartMillis == todayStart
                     val selected = cell.dayStartMillis == selectedDayStart
-                    val hasEvents = cell.eventColorsArgb.isNotEmpty()
+                    val hasEvents = cell.eventColorsArgb.isNotEmpty() || cell.allDayColorsArgb.isNotEmpty()
                     Box(
                         modifier = Modifier
                             .weight(1f)

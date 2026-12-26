@@ -14,6 +14,7 @@ import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
+import androidx.glance.layout.Column
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxSize
@@ -74,15 +75,26 @@ private fun CalendarWidgetContent(
                             modifier = GlanceModifier.width(56.dp),
                         )
                         Spacer(modifier = GlanceModifier.width(6.dp))
-                        Text(
-                            text = event.title,
-                            style = TextStyle(
-                                color = colors.onSurface,
-                                fontSize = 13.sp,
-                            ),
-                            maxLines = 2,
-                            modifier = GlanceModifier.defaultWeight(),
-                        )
+                        Column(modifier = GlanceModifier.defaultWeight()) {
+                            Text(
+                                text = event.title,
+                                style = TextStyle(
+                                    color = colors.onSurface,
+                                    fontSize = 13.sp,
+                                ),
+                                maxLines = 2,
+                            )
+                            event.with?.let { withText ->
+                                Text(
+                                    text = withText,
+                                    style = TextStyle(
+                                        color = colors.onSurfaceVariant,
+                                        fontSize = 11.sp,
+                                    ),
+                                    maxLines = 2,
+                                )
+                            }
+                        }
                     }
                 }
             }

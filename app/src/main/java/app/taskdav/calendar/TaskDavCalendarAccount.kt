@@ -6,14 +6,15 @@ import android.content.ContentResolver
 import android.content.Context
 import android.provider.CalendarContract
 import android.util.Log
+import app.taskdav.caldav.FriendlyErrors
 
 /**
  * Registers a device account so Calendar apps list TaskDav next to DAVx⁵ / Google,
  * including for local-only users (no CalDAV required).
  */
 object TaskDavCalendarAccount {
-    const val ACCOUNT_NAME = "TaskDav"
-    const val ACCOUNT_TYPE = "app.taskdav"
+    const val ACCOUNT_NAME = "compo"
+    const val ACCOUNT_TYPE = "app.compo"
 
     private const val TAG = "TaskDavCalAccount"
 
@@ -61,11 +62,29 @@ object TaskDavCalendarAccount {
             val calendarId = findCalendarId(context)
             val message = when {
                 accountPresent && calendarId != null ->
-                    "TaskDav account is active — enable it in the Calendar app's calendar list."
+                    FriendlyErrors.tr(
+                        "Das compo-Konto ist aktiv – aktiviere es in der Kalenderliste deiner Kalender-App.",
+                        "The compo account is active — enable it in the Calendar app's calendar list.",
+                        "La cuenta de compo está activa: actívala en la lista de calendarios de tu app de calendario.",
+                        "L’account compo è attivo: attivalo nell’elenco calendari della tua app Calendario.",
+                        "Le compte compo est actif : activez-le dans la liste des agendas de votre application Agenda.",
+                    )
                 accountPresent && calendarId == null ->
-                    "TaskDav account exists but no calendar yet. Toggle publish off/on."
+                    FriendlyErrors.tr(
+                        "Das compo-Konto existiert, aber es gibt noch keinen Kalender. Schalte die Veröffentlichung aus und wieder ein.",
+                        "The compo account exists but no calendar yet. Toggle publish off/on.",
+                        "La cuenta de compo existe, pero aún no hay calendario. Desactiva y vuelve a activar la publicación.",
+                        "L’account compo esiste ma non c’è ancora un calendario. Disattiva e riattiva la pubblicazione.",
+                        "Le compte compo existe mais il n’y a pas encore d’agenda. Désactivez puis réactivez la publication.",
+                    )
                 else ->
-                    "TaskDav account not created yet. Turn on Show TaskDav in Android Calendar."
+                    FriendlyErrors.tr(
+                        "Das compo-Konto wurde noch nicht angelegt. Schalte „compo im Android-Kalender anzeigen“ ein.",
+                        "The compo account has not been created yet. Turn on showing compo in the Android calendar.",
+                        "La cuenta de compo aún no se ha creado. Activa la opción de mostrar compo en el calendario de Android.",
+                        "L’account compo non è ancora stato creato. Attiva la visualizzazione di compo nel calendario Android.",
+                        "Le compte compo n’a pas encore été créé. Activez l’affichage de compo dans l’agenda Android.",
+                    )
             }
             Status(accountPresent, calendarId, message)
         }.getOrElse { e ->
@@ -73,7 +92,13 @@ object TaskDavCalendarAccount {
             Status(
                 accountPresent = false,
                 calendarId = null,
-                message = "Could not check calendar status (permission may be needed).",
+                message = FriendlyErrors.tr(
+                    "Der Kalenderstatus konnte nicht geprüft werden (eventuell fehlt eine Berechtigung).",
+                    "Could not check calendar status (permission may be needed).",
+                    "No se pudo comprobar el estado del calendario (puede faltar un permiso).",
+                    "Impossibile verificare lo stato del calendario (potrebbe servire un’autorizzazione).",
+                    "Impossible de vérifier l’état de l’agenda (une autorisation est peut-être nécessaire).",
+                ),
             )
         }
     }

@@ -46,12 +46,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.taskdav.R
+import app.taskdav.ui.common.ColorPickerPanel
 import app.taskdav.TaskDavApp
 import app.taskdav.data.AppearanceStore
 import app.taskdav.data.CalendarViewMode
 import app.taskdav.data.DateOrderPreference
 import app.taskdav.data.FontPreference
 import app.taskdav.data.LanguagePreference
+import app.taskdav.data.ThemeModePreference
 import app.taskdav.ui.onboarding.LanguageChipRow
 import app.taskdav.ui.theme.schemesFromSeed
 import kotlinx.coroutines.launch
@@ -75,6 +77,9 @@ fun AppearanceSettingsScreen(
     )
     val calendarViewId by app.appearanceStore.calendarViewMode.collectAsStateWithLifecycle(
         initialValue = AppearanceStore.DEFAULT_CALENDAR_VIEW,
+    )
+    val themeModeId by app.appearanceStore.themeMode.collectAsStateWithLifecycle(
+        initialValue = ThemeModePreference.SYSTEM.id,
     )
     val scope = rememberCoroutineScope()
 
@@ -141,6 +146,43 @@ fun AppearanceSettingsScreen(
                     language = language,
                     onLanguageChange = onLanguageChange,
                 )
+            }
+
+            item {
+                Text(
+                    stringResource(R.string.appearance_mode_title),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    stringResource(R.string.appearance_mode_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemeModePreference.entries.forEach { mode ->
+                        val label = when (mode) {
+                            ThemeModePreference.SYSTEM -> stringResource(R.string.appearance_mode_auto)
+                            ThemeModePreference.LIGHT -> stringResource(R.string.appearance_mode_light)
+                            ThemeModePreference.DARK -> stringResource(R.string.appearance_mode_dark)
+                        }
+                        val onClick = { scope.launch { app.appearanceStore.setThemeMode(mode.id) }; Unit }
+                        if (mode.id == themeModeId) {
+                            androidx.compose.material3.Button(
+                                onClick = onClick,
+                                modifier = Modifier.weight(1f),
+                            ) { Text(label, maxLines = 1) }
+                        } else {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = onClick,
+                                modifier = Modifier.weight(1f),
+                            ) { Text(label, maxLines = 1) }
+                        }
+                    }
+                }
             }
 
             item {
@@ -214,27 +256,57 @@ fun AppearanceSettingsScreen(
                         ),
                     )
 
+                    ColorPickerPanel(
+                        argb = currentArgb(),
+                        onChange = { c ->
+                            red = ((c shr 16) and 0xFF).toFloat()
+                            green = ((c shr 8) and 0xFF).toFloat()
+                            blue = (c and 0xFF).toFloat()
+                        },
+                    )
+
                     RgbSlider(
                         label = stringResource(R.string.appearance_channel_r),
                         value = red,
                         trackColor = Color(0xFFE53935),
                         onValueChange = { red = it },
-                        onValueChangeFinished = { persistSeed() },
                     )
                     RgbSlider(
                         label = stringResource(R.string.appearance_channel_g),
                         value = green,
                         trackColor = Color(0xFF43A047),
                         onValueChange = { green = it },
-                        onValueChangeFinished = { persistSeed() },
                     )
                     RgbSlider(
                         label = stringResource(R.string.appearance_channel_b),
                         value = blue,
                         trackColor = Color(0xFF1E88E5),
                         onValueChange = { blue = it },
-                        onValueChangeFinished = { persistSeed() },
                     )
+
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            val d = AppearanceStore.DEFAULT_SEED_COLOR
+                            red = ((d shr 16) and 0xFF).toFloat()
+                            green = ((d shr 8) and 0xFF).toFloat()
+                            blue = (d and 0xFF).toFloat()
+                        },
+                    ) { Text(stringResource(R.string.appearance_reset_default)) }
+
+                    // The colour is only applied once saved; leaving the screen discards the draft
+                    val changed = (currentArgb() and 0xFFFFFF) != (seedArgb and 0xFFFFFF)
+                    if (changed) {
+                        Text(
+                            stringResource(R.string.appearance_color_unsaved),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    androidx.compose.material3.Button(
+                        onClick = { persistSeed() },
+                        enabled = changed,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.action_save)) }
                 }
             }
 
@@ -416,6 +488,7 @@ private fun calendarViewModeLabel(mode: CalendarViewMode): String = when (mode) 
     CalendarViewMode.WEEKLY -> stringResource(R.string.calendar_view_weekly)
     CalendarViewMode.MONTHLY -> stringResource(R.string.calendar_view_monthly)
     CalendarViewMode.MONTHLY_AND_DAILY -> stringResource(R.string.calendar_view_monthly_daily)
+    CalendarViewMode.GOOGLE_MONTH -> stringResource(R.string.calendar_view_google_month)
     CalendarViewMode.YEARLY -> stringResource(R.string.calendar_view_yearly)
     CalendarViewMode.EVENT_LIST -> stringResource(R.string.calendar_view_event_list)
 }
@@ -455,7 +528,7 @@ private fun RgbSlider(
     value: Float,
     trackColor: Color,
     onValueChange: (Float) -> Unit,
-    onValueChangeFinished: () -> Unit,
+    onValueChangeFinished: () -> Unit = {},
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,

@@ -1,6 +1,7 @@
 package app.taskdav.caldav
 
 import app.taskdav.data.AccountCredentials
+import app.taskdav.domain.EventExceptions
 import app.taskdav.data.AccountStore
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
@@ -8,6 +9,9 @@ import app.taskdav.data.NoteEntity
 import app.taskdav.data.TaskDavDatabase
 import app.taskdav.data.TaskEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URI
 
@@ -24,6 +28,8 @@ data class SyncResult(
     val eventsPulled: Int = 0,
     val notesPulled: Int = 0,
     val message: String,
+    /** Raw technical problems of this sync (empty when everything worked). */
+    val issues: List<String> = emptyList(),
 )
 
 class SyncEngine(
@@ -32,10 +38,29 @@ class SyncEngine(
     private val httpFactory: CalDavHttpFactory = CalDavHttpFactory(),
     private val discoverer: CollectionDiscoverer = CollectionDiscoverer(httpFactory),
 ) {
+    /** Discovers the calendars of every configured account. Returns the main account's result. */
     suspend fun refreshCollections(): DiscoveryResult = withContext(Dispatchers.IO) {
-        val creds = accountStore.load() ?: throw CalDavException("Account not configured")
+        val accounts = accountStore.loadAll()
+        if (accounts.isEmpty()) throw CalDavException("Account not configured")
+        var mainResult: DiscoveryResult? = null
+        val problems = mutableListOf<String>()
+        for ((index, creds) in accounts.withIndex()) {
+            try {
+                val result = refreshCollectionsFor(creds)
+                if (index == 0) mainResult = result
+            } catch (e: Exception) {
+                if (index == 0) throw e
+                problems += "${creds.displayName()}: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+        if (problems.isNotEmpty()) throw CalDavException("Account " + problems.joinToString("; "))
+        mainResult!!
+    }
+
+    /** Test / discover a single account (used when adding or changing it). */
+    suspend fun refreshCollectionsFor(creds: AccountCredentials): DiscoveryResult = withContext(Dispatchers.IO) {
         val result = discoverer.testAndDiscover(creds)
-        accountStore.save(creds.copy(calendarHome = result.calendarHome))
+        accountStore.saveAccount(creds.copy(calendarHome = result.calendarHome))
 
         val existing = db.collections().getAll()
         val existingByNorm = existing.associateBy { normalizeHref(it.href) }
@@ -48,13 +73,16 @@ class SyncEngine(
                 id = prev?.id ?: 0,
                 href = MultistatusParser.ensureTrailingSlash(remote.href),
                 displayName = remote.displayName,
-                colorArgb = remote.colorArgb,
+                colorArgb = if (prev?.colorLocked == true) prev.colorArgb else remote.colorArgb,
                 supportsVtodo = remote.supportsVtodo,
                 supportsVevent = remote.supportsVevent,
                 supportsVjournal = remote.supportsVjournal,
                 ctag = remote.ctag,
                 syncToken = remote.syncToken,
                 enabled = prev?.enabled ?: true,
+                accountId = prev?.accountId ?: creds.accountId,
+                lastPulledCtag = prev?.lastPulledCtag,
+                colorLocked = prev?.colorLocked ?: false,
             )
             if (prev == null) {
                 db.collections().upsert(entity)
@@ -66,6 +94,7 @@ class SyncEngine(
         // unpublished (dirty) rows; those must be pushed or kept until the user deletes them.
         for (local in existing) {
             if (local.href.startsWith("local://", ignoreCase = true)) continue
+            if (local.accountId != creds.accountId) continue
             if (normalizeHref(local.href) in remoteNorms) continue
             val dirtyTasks = db.tasks().getByCollection(local.id).any { it.dirty || it.deleted }
             val dirtyEvents = db.events().getByCollection(local.id).any { it.dirty || it.deleted }
@@ -82,23 +111,50 @@ class SyncEngine(
         result
     }
 
-    suspend fun syncAll(mode: SyncMode = SyncMode.FULL): SyncResult = withContext(Dispatchers.IO) {
-        val creds = accountStore.load()
-            ?: return@withContext SyncResult(message = "Account not configured")
+    // NonCancellable: the note editor closes right after saving, which cancels its scope. A cancelled
+    // sync could stop after the server already stored a new note but before we recorded it, and the
+    // next sync would upload it again ("Test (2)" on Nextcloud Notes CalDAV).
+    suspend fun syncAll(
+        mode: SyncMode = SyncMode.FULL,
+        onlyIfChanged: Boolean = false,
+    ): SyncResult = withContext(Dispatchers.IO + NonCancellable) {
+        val creds = accountStore.loadAll()
+        if (creds.isEmpty()) return@withContext SyncResult(message = FriendlyErrors.fromText("account not configured").orEmpty())
+        val started = System.currentTimeMillis()
+        val modeLabel = (if (mode == SyncMode.FULL) "full" else "push") + (if (onlyIfChanged) " (background)" else "")
         try {
-            syncAllInternal(creds, mode)
+            // Serialize syncs: the editor triggers a direct push and a WorkManager sync at the same time.
+            // Two parallel pushes of a new note create two notes on servers that assign their own
+            // resource names (Nextcloud Notes CalDAV).
+            val result = syncLock.withLock { syncAllInternal(creds, mode, onlyIfChanged) }
+            SyncLog.add(
+                SyncLog.Entry(
+                    time = started, mode = modeLabel, ok = result.issues.isEmpty(),
+                    message = result.message, details = result.issues,
+                    durationMs = System.currentTimeMillis() - started,
+                ),
+            )
+            result
         } catch (e: Exception) {
-            val msg = "Offline or sync deferred: ${e.message ?: e.javaClass.simpleName}. Local changes kept."
+            val msg = FriendlyErrors.offline(e)
             accountStore.setLastSync(System.currentTimeMillis(), msg)
+            SyncLog.add(
+                SyncLog.Entry(
+                    time = started, mode = modeLabel, ok = false, message = msg,
+                    details = listOf(e.javaClass.simpleName + ": " + (e.message ?: "")),
+                    durationMs = System.currentTimeMillis() - started,
+                ),
+            )
             SyncResult(message = msg)
         }
     }
 
     private suspend fun syncAllInternal(
-        creds: AccountCredentials,
+        creds: List<AccountCredentials>,
         mode: SyncMode,
+        onlyIfChanged: Boolean,
     ): SyncResult {
-        val client = httpFactory.create(creds)
+        val client = httpFactory.createMulti(creds)
 
         val pushedTaskUids = mutableSetOf<String>()
         val pushedEventUids = mutableSetOf<String>()
@@ -115,43 +171,75 @@ class SyncEngine(
         var notesPulled = 0
 
         if (mode == SyncMode.FULL) {
+            var refreshOk = true
             try {
                 refreshCollections()
             } catch (e: Exception) {
+                refreshOk = false
                 pushErrors += "Collection refresh: ${e.message ?: e.javaClass.simpleName}"
             }
 
+            // Background syncs only download collections whose server ctag changed since the last pull.
+            val enabledNow = db.collections().getEnabled().filter { !it.isLocalOnly() }
+            val unchanged: Set<Long> = if (onlyIfChanged && refreshOk) {
+                enabledNow
+                    .filter { !it.ctag.isNullOrBlank() && it.ctag == it.lastPulledCtag }
+                    .map { it.id }
+                    .toSet()
+            } else {
+                emptySet()
+            }
+            val failed = mutableSetOf<Long>()
+
             for (collection in db.collections().getEnabledTodoCollections()) {
-                if (collection.isLocalOnly()) continue
+                if (collection.isLocalOnly() || collection.id in unchanged) continue
                 try {
                     tasksPulled += pullTodos(client, collection, pushedTaskUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull tasks ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabled()) {
                 // Task lists often host linked VEVENTs too (Radicale); don't require supportsVevent
-                if (collection.isLocalOnly()) continue
+                if (collection.isLocalOnly() || collection.id in unchanged) continue
                 if (!collection.supportsVevent && !collection.supportsVtodo) continue
                 try {
                     eventsPulled += pullEvents(client, collection, pushedEventUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull events ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             for (collection in db.collections().getEnabledJournalCollections()) {
-                if (collection.isLocalOnly()) continue
+                if (collection.isLocalOnly() || collection.id in unchanged) continue
                 try {
                     notesPulled += pullNotes(client, collection, pushedNoteUids)
                 } catch (e: Exception) {
+                    failed += collection.id
                     pushErrors += "Pull notes ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
 
-            try {
-                eventsPulled += refreshLinkedEvents(client)
-            } catch (e: Exception) {
-                pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+            // Remember the ctag we are now in sync with
+            if (refreshOk) {
+                for (c in enabledNow) {
+                    if (c.id in unchanged || c.id in failed) continue
+                    val fresh = db.collections().getById(c.id) ?: continue
+                    if (fresh.ctag != fresh.lastPulledCtag) {
+                        db.collections().update(fresh.copy(lastPulledCtag = fresh.ctag))
+                    }
+                }
+            }
+
+            val everythingUnchanged = onlyIfChanged && refreshOk &&
+                enabledNow.isNotEmpty() && unchanged.size == enabledNow.size
+            if (!everythingUnchanged) {
+                try {
+                    eventsPulled += refreshLinkedEvents(client)
+                } catch (e: Exception) {
+                    pushErrors += "Refresh linked events: ${e.message ?: e.javaClass.simpleName}"
+                }
             }
         }
 
@@ -160,23 +248,19 @@ class SyncEngine(
         val stillDirtyEvents = db.events().getDirty().count { !it.deleted }
         val pending = stillDirtyTasks + stillDirtyNotes + stillDirtyEvents
 
-        val parts = mutableListOf(
-            "Pushed ${pushedTaskUids.size} tasks / ${pushedEventUids.size} events / ${pushedNoteUids.size} notes",
+        val msg = FriendlyErrors.syncSummary(
+            pushed = pushedTaskUids.size + pushedEventUids.size + pushedNoteUids.size,
+            pulled = if (mode == SyncMode.FULL) tasksPulled + eventsPulled + notesPulled else null,
+            pending = pending,
+            issues = pushErrors,
         )
-        if (mode == SyncMode.FULL) {
-            parts += "pulled $tasksPulled / $eventsPulled / $notesPulled"
-        }
-        if (pending > 0) parts += "$pending still waiting to upload"
-        var msg = parts.joinToString("; ")
-        if (pushErrors.isNotEmpty()) {
-            msg += ". Issues: ${pushErrors.joinToString("; ")}"
-        }
         accountStore.setLastSync(System.currentTimeMillis(), msg)
         return SyncResult(
             tasksPulled = tasksPulled,
             eventsPulled = eventsPulled,
             notesPulled = notesPulled,
             message = msg,
+            issues = pushErrors,
         )
     }
 
@@ -260,6 +344,10 @@ class SyncEngine(
                         linkedEventUid = parsed.linkedEventUid,
                         isCategory = parsed.isCategory,
                         sortOrder = parsed.sortOrder,
+                        reminderMinutes = parsed.reminderMinutes,
+                        reminderSound = parsed.reminderSound,
+                        rrule = parsed.rrule,
+                        dependsOnUid = parsed.dependsOnUid,
                         icsRaw = obj.ics,
                         dirty = false,
                         deleted = false,
@@ -334,6 +422,13 @@ class SyncEngine(
                         allDay = parsed.allDay,
                         rrule = parsed.rrule,
                         systemEventId = existing?.systemEventId,
+                        reminderMinutes = parsed.reminderMinutes,
+                        reminderSound = parsed.reminderSound,
+                        attendees = parsed.attendees,
+            tzid = parsed.tzid,
+            floating = parsed.floating,
+                        exdates = EventExceptions.encodeExdates(parsed.exdates),
+                        overrides = EventExceptions.encodeOverrides(parsed.overrides),
                         icsRaw = obj.ics,
                         dirty = false,
                         deleted = false,
@@ -414,8 +509,8 @@ class SyncEngine(
         val task = db.tasks().getById(taskId) ?: return@withContext null
         IcalMapper.normalizeUid(task.linkedEventUid) ?: return@withContext null
         val local = findLocalLinkedEvent(task)
-        val creds = accountStore.load() ?: return@withContext local
-        val client = httpFactory.create(creds)
+        val creds = accountStore.loadAll().ifEmpty { return@withContext local }
+        val client = httpFactory.createMulti(creds)
         // Prefer server copy when there are no pending local edits
         if (local != null && !local.dirty) {
             refreshEventFromServer(client, task, local)?.let { return@withContext it }
@@ -621,6 +716,13 @@ class SyncEngine(
             allDay = parsed.allDay,
             rrule = parsed.rrule,
             systemEventId = existing?.systemEventId,
+            reminderMinutes = parsed.reminderMinutes,
+            reminderSound = parsed.reminderSound,
+            attendees = parsed.attendees,
+            tzid = parsed.tzid,
+            floating = parsed.floating,
+            exdates = EventExceptions.encodeExdates(parsed.exdates),
+            overrides = EventExceptions.encodeOverrides(parsed.overrides),
             icsRaw = parsed.icsRaw,
             dirty = false,
             deleted = false,
@@ -647,6 +749,39 @@ class SyncEngine(
             val xml = response.requireSuccess("REPORT VJOURNAL ${collection.displayName}")
             val objects = MultistatusParser.parseCalendarObjects(xml, collection.href)
             val keepUids = mutableListOf<String>()
+            // Some servers (e.g. Nextcloud "Notes CalDAV") store a newly created note under their own
+            // resource name and UID. Notes we just pushed whose href no longer exists on the server are
+            // candidates to be adopted by the matching server object instead of becoming duplicates.
+            val serverHrefs = objects.map { it.href }.toSet()
+            val adoptable = db.notes().getByCollection(collection.id)
+                .filter { it.uid in skipUids && it.href != null && it.href !in serverHrefs }
+                .toMutableList()
+            val unknownServerNotes = mutableListOf<Pair<RemoteObject, ParsedNote>>()
+            for (obj in objects) {
+                for (parsed in runCatching { IcalMapper.parseNotes(obj.ics) }.getOrDefault(emptyList())) {
+                    if (db.notes().getByUid(parsed.uid) == null) {
+                        unknownServerNotes += obj to parsed
+                    }
+                }
+            }
+            suspend fun adopt(local: NoteEntity, ref: RemoteObject, parsed: ParsedNote) {
+                db.notes().update(
+                    local.copy(uid = parsed.uid, href = ref.href, etag = ref.etag, icsRaw = ref.ics),
+                )
+                adoptable.remove(local)
+                unknownServerNotes.removeAll { it.second.uid == parsed.uid }
+            }
+            for ((ref, parsed) in unknownServerNotes.toList()) {
+                val match = adoptable.firstOrNull { it.summary.trim() == parsed.summary.trim() }
+                    ?: adoptable.firstOrNull {
+                        !it.description.isNullOrBlank() && it.description?.trim() == parsed.description?.trim()
+                    }
+                if (match != null) adopt(match, ref, parsed)
+            }
+            if (adoptable.size == 1 && unknownServerNotes.size == 1) {
+                val (ref, parsed) = unknownServerNotes.first()
+                adopt(adoptable.first(), ref, parsed)
+            }
             for (obj in objects) {
                 val parsedList = try {
                     IcalMapper.parseNotes(obj.ics)
@@ -793,6 +928,10 @@ class SyncEngine(
             existingRaw = null,
             isCategory = latest.isCategory,
             sortOrder = latest.sortOrder,
+            reminderMinutes = latest.reminderMinutes,
+            reminderSound = latest.reminderSound,
+            rrule = latest.rrule,
+            dependsOnUid = latest.dependsOnUid,
         )
         val targetHref = MultistatusParser.joinUrl(collection.href, "${latest.uid}.ics")
         val oldHref = latest.href?.takeIf { it.isNotBlank() && !sameResource(it, targetHref) }
@@ -894,6 +1033,13 @@ class SyncEngine(
                     dtEndMillis = end,
                     allDay = latest.allDay,
                     rrule = latest.rrule,
+                    reminderMinutes = latest.reminderMinutes,
+                    reminderSound = latest.reminderSound,
+                    attendees = latest.attendees,
+                    tzid = latest.tzid,
+                    floating = latest.floating,
+                    exdates = EventExceptions.parseExdates(latest.exdates).toList(),
+                    overrides = EventExceptions.parseOverrides(latest.overrides),
                 )
                 val href = latest.href ?: MultistatusParser.joinUrl(collection.href, "${latest.uid}.ics")
                 client.putIcs(href, ics, latest.etag).use { response ->
@@ -942,6 +1088,9 @@ class SyncEngine(
         pushedUids: MutableSet<String>,
     ): List<String> {
         val errors = mutableListOf<String>()
+        // Collections in which a new note was created; re-read right away so a server-assigned
+        // resource name/UID is adopted before the next edit is pushed (prevents "Title (2)" copies).
+        val createdIn = mutableMapOf<Long, CollectionEntity>()
         for (note in db.notes().getDirty()) {
             try {
                 val collection = db.collections().getById(note.collectionId)
@@ -982,8 +1131,10 @@ class SyncEngine(
                     description = latest.description,
                     dtStartMillis = latest.dtStartMillis,
                     categories = latest.categories,
+                    preserveFromIcs = latest.icsRaw,
                 )
                 val href = latest.href ?: MultistatusParser.joinUrl(collection.href, "${latest.uid}.ics")
+                if (latest.href == null) createdIn[collection.id] = collection
                 client.putIcs(href, ics, latest.etag).use { response ->
                     when {
                         response.isSuccessful || response.code == 201 || response.code == 204 -> {
@@ -1022,9 +1173,18 @@ class SyncEngine(
                 errors += "Note ${note.uid}: ${e.message ?: e.javaClass.simpleName}"
             }
         }
+        for (collection in createdIn.values) {
+            try {
+                pullNotes(client, collection, pushedUids)
+            } catch (e: Exception) {
+                errors += "Refresh notes ${collection.displayName}: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
         return errors
     }
 }
+
+private val syncLock = Mutex()
 
 private fun CollectionEntity.isLocalOnly(): Boolean =
     href.startsWith("local://", ignoreCase = true)

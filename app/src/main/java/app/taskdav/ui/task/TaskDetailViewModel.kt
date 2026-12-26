@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.taskdav.R
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.caldav.IcalMapper
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
@@ -28,6 +29,10 @@ data class TaskDetailUiState(
     val collection: CollectionEntity? = null,
     val linkedEvent: EventEntity? = null,
     val subtasks: List<TaskEntity> = emptyList(),
+    /** Task that has to be finished first, if any. */
+    val dependsOn: TaskEntity? = null,
+    /** Open tasks of the same list that can be picked as a prerequisite. */
+    val dependencyCandidates: List<TaskEntity> = emptyList(),
     val loading: Boolean = true,
     val deleted: Boolean = false,
     val showEditEvent: Boolean = false,
@@ -61,6 +66,8 @@ class TaskDetailViewModel(
         val collection: CollectionEntity?,
         val linkedEvent: EventEntity?,
         val subtasks: List<TaskEntity>,
+        val dependsOn: TaskEntity? = null,
+        val candidates: List<TaskEntity> = emptyList(),
     )
 
     init {
@@ -83,7 +90,8 @@ class TaskDetailViewModel(
                 repository.observeCollections(),
                 repository.observeEvents(),
                 childrenFlow,
-            ) { collections, events, children ->
+                repository.observeTasks(),
+            ) { collections, events, children, allTasks ->
                 val linkUid = IcalMapper.normalizeUid(task?.linkedEventUid)
                 val linked = when {
                     linkUid.isNullOrBlank() -> null
@@ -101,6 +109,14 @@ class TaskDetailViewModel(
                     task = task,
                     collection = task?.let { t -> collections.find { it.id == t.collectionId } },
                     linkedEvent = linked,
+                    dependsOn = task?.dependsOnUid?.let { dep -> allTasks.find { it.uid == dep } },
+                    candidates = if (task == null) emptyList() else allTasks.filter {
+                        it.id != task.id &&
+                            it.collectionId == task.collectionId &&
+                            !it.isCategory &&
+                            !TaskTreeBuilder.isCompleted(it) &&
+                            it.dependsOnUid != task.uid
+                    }.sortedBy { it.summary.lowercase() },
                     subtasks = children.sortedWith(
                         compareBy(
                             { TaskTreeBuilder.isCompleted(it) },
@@ -123,6 +139,8 @@ class TaskDetailViewModel(
             collection = snap.collection,
             linkedEvent = snap.linkedEvent,
             subtasks = snap.subtasks,
+            dependsOn = snap.dependsOn,
+            dependencyCandidates = snap.candidates,
             loading = false,
             deleted = wasDeleted,
             showEditEvent = editUi.show,
@@ -145,6 +163,44 @@ class TaskDetailViewModel(
     fun endTask() {
         viewModelScope.launch {
             repository.endTask(taskId)
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    fun addSubtask(text: String) {
+        val parent = ui.value.task ?: return
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            try {
+                repository.addSubtask(parent, text)
+                repository.tryPushLocalChanges()
+                CalDavSyncWorker.enqueueNow(app)
+            } catch (e: Exception) {
+                edit.update { it.copy(error = FriendlyErrors.exception(e)) }
+            }
+        }
+    }
+
+    fun toggleSubtask(id: Long) {
+        viewModelScope.launch {
+            repository.toggleComplete(id)
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    fun setDependsOn(uid: String?) {
+        viewModelScope.launch {
+            repository.setDependsOn(taskId, uid)
+            repository.tryPushLocalChanges()
+            CalDavSyncWorker.enqueueNow(app)
+        }
+    }
+
+    fun detachFromParent() {
+        viewModelScope.launch {
+            repository.setParent(taskId, null)
             repository.tryPushLocalChanges()
             CalDavSyncWorker.enqueueNow(app)
         }

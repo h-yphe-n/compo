@@ -5,12 +5,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.taskdav.R
+import app.taskdav.caldav.FriendlyErrors
 import app.taskdav.TaskDavApp
 import app.taskdav.data.CalendarViewMode
 import app.taskdav.data.CollectionEntity
 import app.taskdav.data.EventEntity
 import app.taskdav.data.TaskEntity
 import app.taskdav.domain.EventRecurrence
+import app.taskdav.domain.forEvents
 import app.taskdav.domain.TaskRepository
 import app.taskdav.sync.CalDavSyncWorker
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +23,25 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Calendar
+import java.util.TimeZone
+
+/** Which part of a recurring event a change applies to. */
+enum class RecurrenceScope { THIS, FOLLOWING, ALL }
+
+/** What the "this / following / all" question is about. */
+enum class ScopeDialogKind { SAVE, DELETE, MOVE }
+
+/** An occurrence that was dragged to a new time and waits for the scope answer. */
+data class PendingMove(
+    val uid: String,
+    val rid: Long,
+    val shownStart: Long,
+    val newStart: Long,
+    val newEnd: Long,
+    val summary: String,
+    val location: String?,
+    val description: String?,
+)
 
 data class CalendarUiState(
     val viewMode: CalendarViewMode = CalendarViewMode.MONTHLY_AND_DAILY,
@@ -34,11 +55,18 @@ data class CalendarUiState(
     /** Selected day, or null after changing months/weeks until the user picks a day. */
     val selectedDayStartMillis: Long? = CalendarViewModel.startOfDayMillis(),
     val collectionFilter: Long? = null,
+    val eventFilter: EventFilter = EventFilter(),
     val syncMessage: String? = null,
     val syncing: Boolean = false,
     val error: String? = null,
     val showEditor: Boolean = false,
     val editingEventId: Long? = null,
+    /** Set while a recurring event is open: the start this occurrence originally had in the series. */
+    val editingOccurrenceRid: Long? = null,
+    /** Raw start (as stored) of the occurrence that was opened, to shift the whole series by the same amount. */
+    val editingOccurrenceStart: Long? = null,
+    val scopeDialog: ScopeDialogKind? = null,
+    val pendingMove: PendingMove? = null,
     val editorSummary: String = "",
     val editorStartMillis: Long = System.currentTimeMillis(),
     val editorEndMillis: Long = System.currentTimeMillis() + CalendarViewModel.DEFAULT_DURATION_MS,
@@ -46,6 +74,12 @@ data class CalendarUiState(
     val editorDescription: String = "",
     val editorCollectionId: Long? = null,
     val editorRecurrence: EventRecurrence.EditState = EventRecurrence.EditState(),
+    /** All-day event: editor start/end hold local midnight of the first and last day (inclusive). */
+    val editorAllDay: Boolean = false,
+    val editorReminderMinutes: Int? = null,
+    val editorReminderSound: Boolean = false,
+    /** Attendees as "name<TAB>email" lines. */
+    val editorAttendees: String = "",
     /** Full-day hourly timeline (opened by tapping the already-selected date). */
     val showHourlyDay: Boolean = false,
 )
@@ -62,6 +96,25 @@ data class MonthDayCell(
     val inCurrentMonth: Boolean,
     /** Calendar colors for events on this day (ARGB), capped for the grid dots. */
     val eventColorsArgb: List<Int>,
+    /** Calendar colors of all-day events on this day (ARGB), drawn as bars under the dots. */
+    val allDayColorsArgb: List<Int> = emptyList(),
+)
+
+/** One line inside a day cell of the Google-style month grid. */
+data class MonthEntry(
+    val event: EventEntity,
+    val colorArgb: Int?,
+    val allDay: Boolean,
+    /** Local midnight of the first / last day the event covers. */
+    val firstDayMillis: Long,
+    val lastDayMillis: Long,
+)
+
+data class GoogleDayCell(
+    val dayStartMillis: Long,
+    val dayOfMonth: Int,
+    val inCurrentMonth: Boolean,
+    val entries: List<MonthEntry>,
 )
 
 class CalendarViewModel(
@@ -69,6 +122,13 @@ class CalendarViewModel(
     private val repository: TaskRepository,
 ) : ViewModel() {
     private val appearanceStore = (app as TaskDavApp).appearanceStore
+
+    /** Calendar chosen in Settings for new events (href), kept in sync with the store. */
+    private var defaultCalendarHref: String? = null
+
+    init {
+        viewModelScope.launch { appearanceStore.defaultCalendarHref.collect { defaultCalendarHref = it } }
+    }
 
     private val _ui = MutableStateFlow(
         CalendarUiState(syncMessage = repository.lastSyncMessage()),
@@ -91,7 +151,10 @@ class CalendarViewModel(
         repository.observeEvents(),
         _ui,
     ) { events, state ->
-        events.filter { state.collectionFilter == null || it.collectionId == state.collectionFilter }
+        events.filter {
+            (state.collectionFilter == null || it.collectionId == state.collectionFilter) &&
+                state.eventFilter.matches(it)
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val monthCells: StateFlow<List<MonthDayCell>> = combine(
@@ -101,6 +164,16 @@ class CalendarViewModel(
     ) { events, collections, state ->
         val expanded = expandForMonthGrid(events, state.visibleMonthStartMillis)
         buildMonthCells(state.visibleMonthStartMillis, expanded, collections)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Month grid with the events of every day (Google-style view); only as many weeks as the month needs. */
+    val googleMonth: StateFlow<List<GoogleDayCell>> = combine(
+        filteredEvents,
+        collections,
+        _ui,
+    ) { events, collections, state ->
+        val expanded = expandForMonthGrid(events, state.visibleMonthStartMillis)
+        buildGoogleMonth(state.visibleMonthStartMillis, expanded, collections)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** 12 mini-month grids for the visible year. */
@@ -189,6 +262,14 @@ class CalendarViewModel(
             )
         }
         viewModelScope.launch {
+            appRef.calendarJumpDay.collect { day ->
+                if (day != null) {
+                    appRef.calendarJumpDay.value = null
+                    selectDay(day)
+                }
+            }
+        }
+        viewModelScope.launch {
             appRef.pendingEventCompose.collect { pending ->
                 openCreatePrefilled(
                     title = pending.title,
@@ -212,6 +293,7 @@ class CalendarViewModel(
                     mode != CalendarViewMode.YEARLY &&
                     mode != CalendarViewMode.EVENT_LIST &&
                     mode != CalendarViewMode.MONTHLY &&
+                    mode != CalendarViewMode.GOOGLE_MONTH &&
                     mode != CalendarViewMode.WEEKLY
                 val today = startOfDay(System.currentTimeMillis())
                 state.copy(
@@ -293,6 +375,32 @@ class CalendarViewModel(
         }
     }
 
+    /** Jumps to a month in the current view mode (from the month/year picker). */
+    fun jumpToMonth(year: Int, monthIndex: Int) {
+        val monthStart = Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, monthIndex)
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        _ui.update {
+            it.copy(
+                visibleMonthStartMillis = monthStart,
+                visibleYear = year,
+                selectedDayStartMillis = null,
+                showHourlyDay = false,
+                error = null,
+            )
+        }
+    }
+
+    fun jumpToYear(year: Int) {
+        _ui.update { it.copy(visibleYear = year, selectedDayStartMillis = null, showHourlyDay = false, error = null) }
+    }
+
     fun shiftYear(deltaYears: Int) {
         _ui.update { state ->
             state.copy(
@@ -368,6 +476,10 @@ class CalendarViewModel(
         }
     }
 
+    fun setEventFilter(filter: EventFilter) {
+        _ui.update { it.copy(eventFilter = filter) }
+    }
+
     fun setCollectionFilter(id: Long?) {
         _ui.update { it.copy(collectionFilter = id) }
     }
@@ -382,7 +494,7 @@ class CalendarViewModel(
                 _ui.update {
                     it.copy(
                         syncing = false,
-                        error = e.message,
+                        error = FriendlyErrors.exception(e),
                         syncMessage = repository.lastSyncMessage(),
                     )
                 }
@@ -414,7 +526,7 @@ class CalendarViewModel(
             ?: startOfDay(System.currentTimeMillis())
         val start = beginMillis ?: (day + 10 * 60 * 60 * 1000L)
         val end = endMillis?.coerceAtLeast(start + MIN_DURATION_MS) ?: (start + DEFAULT_DURATION_MS)
-        val cols = collections.value.filter { it.supportsVevent || it.supportsVtodo }
+        val cols = collections.value.forEvents()
         _ui.update {
             it.copy(
                 showEditor = true,
@@ -424,9 +536,14 @@ class CalendarViewModel(
                 editorEndMillis = end,
                 editorLocation = location,
                 editorDescription = description,
-                editorCollectionId = it.collectionFilter
+                editorCollectionId = it.collectionFilter?.takeIf { f -> cols.any { c -> c.id == f } }
+                    ?: cols.firstOrNull { c -> c.href == defaultCalendarHref }?.id
                     ?: cols.firstOrNull()?.id,
                 editorRecurrence = EventRecurrence.EditState(),
+                editorAllDay = false,
+                editorReminderMinutes = null,
+                editorReminderSound = false,
+                editorAttendees = "",
                 error = if (cols.isEmpty()) {
                     app.getString(R.string.calendar_error_no_calendar)
                 } else {
@@ -441,28 +558,60 @@ class CalendarViewModel(
     fun openEdit(event: EventEntity) {
         viewModelScope.launch {
             val master = repository.getEventByUid(event.uid) ?: event
-            val start = master.dtStartMillis ?: System.currentTimeMillis()
-            val end = master.dtEndMillis ?: (start + DEFAULT_DURATION_MS)
+            // Recurring: the editor shows the tapped occurrence (its own time and, if changed, its own text)
+            val recurring = !master.rrule.isNullOrBlank()
+            val shown = if (recurring) event else master
+            var start = shown.dtStartMillis ?: System.currentTimeMillis()
+            var end = shown.dtEndMillis ?: (start + DEFAULT_DURATION_MS)
+            if (master.allDay) {
+                // Stored as UTC midnight with exclusive end; editor shows local first/last day.
+                val rawStart = start
+                start = utcDateToLocalMidnight(rawStart)
+                end = if (shown.dtEndMillis != null && shown.dtEndMillis > rawStart) {
+                    addDays(utcDateToLocalMidnight(shown.dtEndMillis), -1).coerceAtLeast(start)
+                } else {
+                    start
+                }
+            }
             _ui.update {
                 it.copy(
                     showEditor = true,
                     editingEventId = master.id,
-                    editorSummary = master.summary,
+                    editingOccurrenceRid = if (recurring) (event.occurrenceRid ?: event.dtStartMillis) else null,
+                    editingOccurrenceStart = if (recurring) event.dtStartMillis else null,
+                    scopeDialog = null,
+                    editorSummary = shown.summary,
                     editorStartMillis = start,
                     editorEndMillis = end,
-                    editorLocation = master.location.orEmpty(),
-                    editorDescription = master.description.orEmpty(),
+                    editorLocation = shown.location.orEmpty(),
+                    editorDescription = shown.description.orEmpty(),
                     editorCollectionId = master.collectionId,
                     editorRecurrence = EventRecurrence.fromRrule(master.rrule),
+                    editorAllDay = master.allDay,
+                    editorReminderMinutes = master.reminderMinutes,
+                    editorReminderSound = master.reminderSound,
+                    editorAttendees = master.attendees.orEmpty(),
                     error = null,
                 )
             }
         }
     }
 
-    fun dismissEditor() {
-        _ui.update { it.copy(showEditor = false, editingEventId = null, error = null) }
+    /** Turns the open editor into a new event with the same content; saving creates the copy. */
+    fun duplicateEditing() {
+        _ui.update { it.copy(editingEventId = null, editingOccurrenceRid = null, editingOccurrenceStart = null, error = null) }
     }
+
+    fun dismissEditor() {
+        _ui.update {
+            it.copy(
+                showEditor = false, editingEventId = null, editingOccurrenceRid = null,
+                editingOccurrenceStart = null, scopeDialog = null, error = null,
+            )
+        }
+    }
+
+    fun dismissScopeDialog() = _ui.update { it.copy(scopeDialog = null, pendingMove = null) }
 
     fun setEditorSummary(v: String) = _ui.update { it.copy(editorSummary = v) }
     fun setEditorLocation(v: String) = _ui.update { it.copy(editorLocation = v) }
@@ -471,16 +620,51 @@ class CalendarViewModel(
     fun setEditorRecurrence(state: EventRecurrence.EditState) =
         _ui.update { it.copy(editorRecurrence = state) }
     fun setEditorStart(millis: Long) = _ui.update {
-        it.copy(
-            editorStartMillis = millis,
-            editorEndMillis = millis + DEFAULT_DURATION_MS,
-        )
+        if (it.editorAllDay) {
+            val day = startOfDay(millis)
+            it.copy(editorStartMillis = day, editorEndMillis = it.editorEndMillis.coerceAtLeast(day))
+        } else {
+            it.copy(
+                editorStartMillis = millis,
+                editorEndMillis = millis + DEFAULT_DURATION_MS,
+            )
+        }
     }
     fun setEditorEnd(millis: Long) = _ui.update {
-        it.copy(editorEndMillis = millis.coerceAtLeast(it.editorStartMillis + MIN_DURATION_MS))
+        if (it.editorAllDay) {
+            it.copy(editorEndMillis = startOfDay(millis).coerceAtLeast(it.editorStartMillis))
+        } else {
+            it.copy(editorEndMillis = millis.coerceAtLeast(it.editorStartMillis + MIN_DURATION_MS))
+        }
+    }
+    fun setEditorReminder(minutes: Int?, sound: Boolean) =
+        _ui.update { it.copy(editorReminderMinutes = minutes, editorReminderSound = sound) }
+    fun setEditorAttendees(attendees: String) = _ui.update { it.copy(editorAttendees = attendees) }
+    fun setEditorAllDay(allDay: Boolean) = _ui.update {
+        if (allDay == it.editorAllDay) return@update it
+        if (allDay) {
+            val startDay = startOfDay(it.editorStartMillis)
+            it.copy(
+                editorAllDay = true,
+                editorStartMillis = startDay,
+                editorEndMillis = startOfDay(it.editorEndMillis).coerceAtLeast(startDay),
+            )
+        } else {
+            val start = startOfDay(it.editorStartMillis) + 10 * 60 * 60 * 1000L // 10:00
+            it.copy(
+                editorAllDay = false,
+                editorStartMillis = start,
+                editorEndMillis = start + DEFAULT_DURATION_MS,
+            )
+        }
     }
 
-    fun saveEditor() {
+    fun saveEditor() = performSave(null)
+
+    /** Answer of the "this / following / all" question after tapping save on a recurring event. */
+    fun saveEditorScoped(scope: RecurrenceScope) = performSave(scope)
+
+    private fun performSave(scope: RecurrenceScope?) {
         viewModelScope.launch {
             val state = _ui.value
             val collectionId = state.editorCollectionId
@@ -492,18 +676,30 @@ class CalendarViewModel(
                 _ui.update { it.copy(error = app.getString(R.string.calendar_error_end_after_start)) }
                 return@launch
             }
-            val rrule = state.editorRecurrence.toRrule()
+            val rrule = state.editorRecurrence.toRrule(state.editorAllDay)
+            val allDay = state.editorAllDay
+            // All-day: DTSTART = first day, DTEND = day after the last day (exclusive), as UTC midnight dates.
+            val startMillis = if (allDay) localDateToUtcMidnight(state.editorStartMillis) else state.editorStartMillis
+            val endMillis = if (allDay) {
+                localDateToUtcMidnight(addDays(state.editorEndMillis, 1))
+            } else {
+                state.editorEndMillis
+            }
             try {
                 val editId = state.editingEventId
                 if (editId == null) {
                     repository.createEvent(
                         collectionId = collectionId,
                         summary = state.editorSummary,
-                        startMillis = state.editorStartMillis,
-                        endMillis = state.editorEndMillis,
+                        startMillis = startMillis,
+                        endMillis = endMillis,
                         location = state.editorLocation,
                         description = state.editorDescription,
                         rrule = rrule,
+                        allDay = allDay,
+                        reminderMinutes = state.editorReminderMinutes,
+                        reminderSound = state.editorReminderSound,
+                        attendees = state.editorAttendees,
                     )
                 } else {
                     val existing = repository.getEventByUid(
@@ -511,37 +707,193 @@ class CalendarViewModel(
                             ?: filteredEvents.value.find { it.id == editId }?.uid
                             ?: return@launch,
                     ) ?: return@launch
-                    repository.updateEvent(
-                        uid = existing.uid,
-                        summary = state.editorSummary,
-                        startMillis = state.editorStartMillis,
-                        endMillis = state.editorEndMillis,
-                        location = state.editorLocation,
-                        description = state.editorDescription,
-                        rrule = rrule,
-                        updateRrule = true,
-                        collectionId = collectionId,
-                    )
+                    val rid = state.editingOccurrenceRid
+                    val inSeries = rid != null && !existing.rrule.isNullOrBlank()
+                    if (inSeries && scope == null) {
+                        _ui.update { it.copy(scopeDialog = ScopeDialogKind.SAVE) }
+                        return@launch
+                    }
+                    val seedStart = existing.dtStartMillis ?: startMillis
+                    // "This and following" on the first occurrence is the same as "all"
+                    val effective = if (inSeries && scope == RecurrenceScope.FOLLOWING && rid!! <= seedStart) {
+                        RecurrenceScope.ALL
+                    } else {
+                        scope
+                    }
+                    when {
+                        inSeries && effective == RecurrenceScope.THIS -> repository.updateOccurrence(
+                            uid = existing.uid,
+                            rid = rid!!,
+                            summary = state.editorSummary,
+                            location = state.editorLocation,
+                            description = state.editorDescription,
+                            startMillis = startMillis,
+                            endMillis = endMillis,
+                        )
+                        inSeries && effective == RecurrenceScope.FOLLOWING -> repository.splitSeries(
+                            uid = existing.uid,
+                            rid = rid!!,
+                            summary = state.editorSummary,
+                            startMillis = startMillis,
+                            endMillis = endMillis,
+                            location = state.editorLocation,
+                            description = state.editorDescription,
+                            // untouched rule: keep the old one (so COUNT is shared correctly)
+                            rrule = if (state.editorRecurrence != EventRecurrence.fromRrule(existing.rrule)) rrule else null,
+                            collectionId = collectionId,
+                            allDay = allDay,
+                            reminderMinutes = state.editorReminderMinutes,
+                            reminderSound = state.editorReminderSound,
+                            attendees = state.editorAttendees,
+                        )
+                        else -> {
+                            // whole series: shift the series start by what the opened occurrence was moved by
+                            val shownRaw = state.editingOccurrenceStart
+                            val delta = if (inSeries && shownRaw != null) startMillis - shownRaw else 0L
+                            val newStart = if (inSeries) seedStart + delta else startMillis
+                            repository.updateEvent(
+                                uid = existing.uid,
+                                summary = state.editorSummary,
+                                startMillis = newStart,
+                                endMillis = newStart + (endMillis - startMillis),
+                                location = state.editorLocation,
+                                description = state.editorDescription,
+                                rrule = rrule,
+                                updateRrule = true,
+                                allDay = allDay,
+                                reminderMinutes = state.editorReminderMinutes,
+                                reminderSound = state.editorReminderSound,
+                                updateReminder = true,
+                                attendees = state.editorAttendees,
+                                updateAttendees = true,
+                                collectionId = collectionId,
+                            )
+                        }
+                    }
                 }
                 CalDavSyncWorker.enqueueNow(app)
-                _ui.update { it.copy(showEditor = false, editingEventId = null, error = null) }
+                dismissEditor()
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message) }
+                _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
             }
         }
     }
 
-    fun deleteEditing() {
+    fun deleteEditing() = performDelete(null)
+
+    fun deleteEditingScoped(scope: RecurrenceScope) = performDelete(scope)
+
+    private fun performDelete(scope: RecurrenceScope?) {
         viewModelScope.launch {
-            val id = _ui.value.editingEventId ?: return@launch
+            val state = _ui.value
+            val id = state.editingEventId ?: return@launch
             try {
-                repository.deleteEvent(id)
+                val rid = state.editingOccurrenceRid
+                if (rid != null && scope == null) {
+                    _ui.update { it.copy(scopeDialog = ScopeDialogKind.DELETE) }
+                    return@launch
+                }
+                val master = if (rid != null) repository.getEventById(id) else null
+                when {
+                    rid != null && master != null && scope == RecurrenceScope.THIS ->
+                        repository.deleteOccurrence(master.uid, rid)
+                    rid != null && master != null && scope == RecurrenceScope.FOLLOWING ->
+                        repository.deleteThisAndFollowing(master.uid, rid)
+                    else -> repository.deleteEvent(id)
+                }
                 CalDavSyncWorker.enqueueNow(app)
-                _ui.update { it.copy(showEditor = false, editingEventId = null, error = null) }
+                dismissEditor()
                 repository.tryPushLocalChanges()
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message) }
+                _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
+            }
+        }
+    }
+
+    /**
+     * An event was dragged to a new time. Plain events move right away; for a recurring one the user is asked
+     * whether only this occurrence, this and the following, or the whole series moves.
+     */
+    fun requestMove(item: CalendarDayItem, newStart: Long, newEnd: Long) {
+        viewModelScope.launch {
+            val master = repository.getEventByUid(item.event.uid) ?: return@launch
+            val shownStart = item.event.dtStartMillis ?: return@launch
+            if (master.rrule.isNullOrBlank()) {
+                try {
+                    repository.updateEvent(
+                        uid = master.uid,
+                        summary = master.summary,
+                        startMillis = newStart,
+                        endMillis = newEnd,
+                        location = master.location,
+                        description = master.description,
+                    )
+                    CalDavSyncWorker.enqueueNow(app)
+                    repository.tryPushLocalChanges()
+                } catch (e: Exception) {
+                    _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
+                }
+                return@launch
+            }
+            _ui.update {
+                it.copy(
+                    scopeDialog = ScopeDialogKind.MOVE,
+                    pendingMove = PendingMove(
+                        uid = master.uid,
+                        rid = item.event.occurrenceRid ?: shownStart,
+                        shownStart = shownStart,
+                        newStart = newStart,
+                        newEnd = newEnd,
+                        summary = item.event.summary,
+                        location = item.event.location,
+                        description = item.event.description,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun confirmMove(scope: RecurrenceScope) {
+        viewModelScope.launch {
+            val move = _ui.value.pendingMove ?: return@launch
+            _ui.update { it.copy(scopeDialog = null, pendingMove = null) }
+            try {
+                val master = repository.getEventByUid(move.uid) ?: return@launch
+                val seedStart = master.dtStartMillis ?: move.shownStart
+                val effective = if (scope == RecurrenceScope.FOLLOWING && move.rid <= seedStart) {
+                    RecurrenceScope.ALL
+                } else {
+                    scope
+                }
+                when (effective) {
+                    RecurrenceScope.THIS -> repository.updateOccurrence(
+                        uid = move.uid, rid = move.rid, summary = move.summary, location = move.location,
+                        description = move.description, startMillis = move.newStart, endMillis = move.newEnd,
+                    )
+                    RecurrenceScope.FOLLOWING -> repository.splitSeries(
+                        uid = move.uid, rid = move.rid, summary = move.summary,
+                        startMillis = move.newStart, endMillis = move.newEnd,
+                        location = move.location, description = move.description, rrule = null,
+                        collectionId = master.collectionId, allDay = master.allDay,
+                        reminderMinutes = master.reminderMinutes, reminderSound = master.reminderSound,
+                        attendees = master.attendees,
+                    )
+                    RecurrenceScope.ALL -> {
+                        val delta = move.newStart - move.shownStart
+                        repository.updateEvent(
+                            uid = move.uid, summary = master.summary,
+                            startMillis = seedStart + delta,
+                            // keeps the (possibly resized) length of the dragged occurrence
+                            endMillis = seedStart + delta + (move.newEnd - move.newStart),
+                            location = master.location, description = master.description,
+                        )
+                    }
+                }
+                CalDavSyncWorker.enqueueNow(app)
+                repository.tryPushLocalChanges()
+            } catch (e: Exception) {
+                _ui.update { it.copy(error = FriendlyErrors.exception(e)) }
             }
         }
     }
@@ -653,14 +1005,50 @@ class CalendarViewModel(
                 .toList()
         }
 
-        fun overlapsDay(event: EventEntity, dayStart: Long, dayEnd: Long): Boolean {
-            val start = event.dtStartMillis ?: return false
-            val end = when {
-                event.dtEndMillis != null && event.dtEndMillis > start -> event.dtEndMillis
-                event.allDay -> start + DAY_MS
-                else -> start + DEFAULT_DURATION_MS
+        /** All-day events are stored as UTC midnight of their date; map to local midnight of that date. */
+        fun utcDateToLocalMidnight(utcMillis: Long): Long {
+            val utc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = utcMillis }
+            return Calendar.getInstance().apply {
+                clear()
+                set(utc.get(Calendar.YEAR), utc.get(Calendar.MONTH), utc.get(Calendar.DAY_OF_MONTH))
+            }.timeInMillis
+        }
+
+        /** Local date of [localMillis] as UTC midnight (iCalendar DATE value). */
+        fun localDateToUtcMidnight(localMillis: Long): Long {
+            val local = Calendar.getInstance().apply { timeInMillis = localMillis }
+            return Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                clear()
+                set(local.get(Calendar.YEAR), local.get(Calendar.MONTH), local.get(Calendar.DAY_OF_MONTH))
+            }.timeInMillis
+        }
+
+        fun addDays(localMillis: Long, days: Int): Long =
+            Calendar.getInstance().apply {
+                timeInMillis = localMillis
+                add(Calendar.DAY_OF_MONTH, days)
+            }.timeInMillis
+
+        /** Local [start, endExclusive) range used to place an event on days. */
+        fun displayRange(event: EventEntity): Pair<Long, Long>? {
+            val start = event.dtStartMillis ?: return null
+            if (event.allDay) {
+                val s = utcDateToLocalMidnight(start)
+                val e = event.dtEndMillis?.takeIf { it > start }?.let { utcDateToLocalMidnight(it) }
+                    ?: addDays(s, 1)
+                return s to e.coerceAtLeast(addDays(s, 1))
             }
-            return start < dayEnd && end > dayStart
+            val end = if (event.dtEndMillis != null && event.dtEndMillis > start) {
+                event.dtEndMillis
+            } else {
+                start + DEFAULT_DURATION_MS
+            }
+            return start to end
+        }
+
+        fun overlapsDay(event: EventEntity, dayStart: Long, dayEnd: Long): Boolean {
+            val (s, e) = displayRange(event) ?: return false
+            return s < dayEnd && e > dayStart
         }
 
         fun buildMonthCells(
@@ -685,22 +1073,18 @@ class CalendarViewModel(
 
             val colorByCollection = collections.associate { it.id to (it.colorArgb ?: DEFAULT_CALENDAR_COLOR) }
             val colorsByDay = HashMap<Long, MutableList<Int>>()
+            val allDayByDay = HashMap<Long, MutableList<Int>>()
             for (event in events) {
-                val start = event.dtStartMillis ?: continue
-                val endExclusive = when {
-                    event.dtEndMillis != null && event.dtEndMillis > start -> event.dtEndMillis
-                    event.allDay -> start + DAY_MS
-                    else -> start + DEFAULT_DURATION_MS
-                }
+                val (start, endExclusive) = displayRange(event) ?: continue
                 val color = colorByCollection[event.collectionId] ?: DEFAULT_CALENDAR_COLOR
                 var day = startOfDay(start)
                 val last = startOfDay(endExclusive - 1)
                 while (day <= last) {
-                    val list = colorsByDay.getOrPut(day) { mutableListOf() }
-                    if (list.size < MAX_EVENT_DOTS) {
+                    val list = (if (event.allDay) allDayByDay else colorsByDay).getOrPut(day) { mutableListOf() }
+                    if (list.size < (if (event.allDay) MAX_ALL_DAY_BARS else MAX_EVENT_DOTS)) {
                         list += color
                     }
-                    day += DAY_MS
+                    day = addDays(day, 1)
                 }
             }
 
@@ -713,6 +1097,58 @@ class CalendarViewModel(
                     dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
                     inCurrentMonth = inMonth,
                     eventColorsArgb = colorsByDay[dayStart].orEmpty(),
+                    allDayColorsArgb = allDayByDay[dayStart].orEmpty(),
+                )
+                cal.add(Calendar.DAY_OF_MONTH, 1)
+                cell
+            }
+        }
+
+        fun buildGoogleMonth(
+            monthStartMillis: Long,
+            events: List<EventEntity>,
+            collections: List<CollectionEntity>,
+        ): List<GoogleDayCell> {
+            val cal = Calendar.getInstance().apply {
+                timeInMillis = monthStartMillis
+                set(Calendar.DAY_OF_MONTH, 1)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val month = cal.get(Calendar.MONTH)
+            val year = cal.get(Calendar.YEAR)
+            val offset = (cal.get(Calendar.DAY_OF_WEEK) - Calendar.MONDAY + 7) % 7
+            // Always 6 week rows so the grid keeps the same size in every month
+            val weeks = 6
+            cal.add(Calendar.DAY_OF_MONTH, -offset)
+
+            val colorByCollection = collections.associate { it.id to it.colorArgb }
+            val byDay = HashMap<Long, MutableList<MonthEntry>>()
+            for (event in events) {
+                val (start, endExclusive) = displayRange(event) ?: continue
+                var day = startOfDay(start)
+                val last = startOfDay(endExclusive - 1)
+                val entry = MonthEntry(event, colorByCollection[event.collectionId], event.allDay, day, last)
+                while (day <= last) {
+                    byDay.getOrPut(day) { mutableListOf() } += entry
+                    day = addDays(day, 1)
+                }
+            }
+            return List(weeks * 7) {
+                val dayStart = cal.timeInMillis
+                val cell = GoogleDayCell(
+                    dayStartMillis = dayStart,
+                    dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+                    inCurrentMonth = cal.get(Calendar.MONTH) == month && cal.get(Calendar.YEAR) == year,
+                    entries = byDay[dayStart].orEmpty().sortedWith(
+                        compareBy(
+                            { !it.allDay },
+                            { it.event.dtStartMillis ?: Long.MAX_VALUE },
+                            { it.event.summary.lowercase() },
+                        ),
+                    ),
                 )
                 cal.add(Calendar.DAY_OF_MONTH, 1)
                 cell
@@ -720,6 +1156,7 @@ class CalendarViewModel(
         }
 
         private const val MAX_EVENT_DOTS = 3
+        private const val MAX_ALL_DAY_BARS = 2
         private const val DEFAULT_CALENDAR_COLOR = 0xFF2B6A4F.toInt()
     }
 }

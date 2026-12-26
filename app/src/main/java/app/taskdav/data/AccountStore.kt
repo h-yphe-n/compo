@@ -4,12 +4,28 @@ import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
+const val DEFAULT_ACCOUNT_ID = "default"
+
 data class AccountCredentials(
     val baseUrl: String,
     val username: String,
     val password: String,
     val calendarHome: String? = null,
-)
+    val accountId: String = DEFAULT_ACCOUNT_ID,
+    /** Optional user-facing name ("Work", "Private"). */
+    val label: String = "",
+) {
+    /** Host (and port, if any) used to tell servers apart. */
+    fun hostKey(): String? = runCatching {
+        val u = java.net.URI(baseUrl.trim())
+        val port = if (u.port > 0) u.port else if (u.scheme.equals("http", true)) 80 else 443
+        "${u.host?.lowercase()}:$port"
+    }.getOrNull()
+
+    fun displayName(): String = label.ifBlank {
+        runCatching { java.net.URI(baseUrl.trim()).host }.getOrNull() ?: baseUrl
+    }
+}
 
 enum class SyncBackend(val id: String, val badgeLabel: String) {
     LOCAL("local", "LOCAL"),
@@ -75,7 +91,71 @@ class AccountStore(context: Context) {
             username = prefs.getString(KEY_USERNAME, "")!!,
             password = prefs.getString(KEY_PASSWORD, "")!!,
             calendarHome = prefs.getString(KEY_CALENDAR_HOME, null),
+            accountId = DEFAULT_ACCOUNT_ID,
+            label = prefs.getString(KEY_LABEL, "") ?: "",
         )
+    }
+
+    /** Main account plus any additional servers. */
+    fun loadAll(): List<AccountCredentials> = buildList {
+        load()?.let { add(it) }
+        addAll(loadExtras())
+    }
+
+    fun loadById(id: String): AccountCredentials? = loadAll().find { it.accountId == id }
+
+    private fun loadExtras(): List<AccountCredentials> {
+        val raw = prefs.getString(KEY_EXTRA_ACCOUNTS, null) ?: return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                AccountCredentials(
+                    baseUrl = o.getString("baseUrl"),
+                    username = o.getString("username"),
+                    password = o.getString("password"),
+                    calendarHome = o.optString("calendarHome", "").ifBlank { null },
+                    accountId = o.getString("id"),
+                    label = o.optString("label", ""),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveExtras(list: List<AccountCredentials>) {
+        val arr = org.json.JSONArray()
+        list.forEach { c ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("id", c.accountId)
+                    .put("baseUrl", c.baseUrl.trim().trimEnd('/'))
+                    .put("username", c.username)
+                    .put("password", c.password)
+                    .put("calendarHome", c.calendarHome ?: "")
+                    .put("label", c.label),
+            )
+        }
+        prefs.edit().putString(KEY_EXTRA_ACCOUNTS, arr.toString()).apply()
+    }
+
+    /** Adds an additional account and returns it with its new id. */
+    fun addExtraAccount(credentials: AccountCredentials): AccountCredentials {
+        val created = credentials.copy(accountId = java.util.UUID.randomUUID().toString())
+        saveExtras(loadExtras() + created)
+        return created
+    }
+
+    /** Saves changes to any account (main or additional). */
+    fun saveAccount(credentials: AccountCredentials) {
+        if (credentials.accountId == DEFAULT_ACCOUNT_ID) {
+            save(credentials)
+        } else {
+            saveExtras(loadExtras().map { if (it.accountId == credentials.accountId) credentials else it })
+        }
+    }
+
+    fun removeExtraAccount(id: String) {
+        saveExtras(loadExtras().filter { it.accountId != id })
     }
 
     fun save(credentials: AccountCredentials) {
@@ -84,6 +164,7 @@ class AccountStore(context: Context) {
             .putString(KEY_USERNAME, credentials.username)
             .putString(KEY_PASSWORD, credentials.password)
             .putString(KEY_CALENDAR_HOME, credentials.calendarHome)
+            .putString(KEY_LABEL, credentials.label)
             .apply()
     }
 
@@ -111,6 +192,8 @@ class AccountStore(context: Context) {
         private const val KEY_USERNAME = "username"
         private const val KEY_PASSWORD = "password"
         private const val KEY_CALENDAR_HOME = "calendar_home"
+        private const val KEY_LABEL = "label"
+        private const val KEY_EXTRA_ACCOUNTS = "extra_accounts"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_SYNC_MSG = "last_sync_msg"
         private const val KEY_SYNC_BACKEND = "sync_backend"

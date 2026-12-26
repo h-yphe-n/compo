@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -34,7 +35,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,7 +52,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.taskdav.R
+import app.taskdav.ui.common.LocalHomeBackEnabled
 import app.taskdav.ui.common.DateFormats
+import app.taskdav.ui.theme.TypeColors
 import app.taskdav.ui.theme.collectionColorOrDefault
 import java.util.Calendar
 import java.util.Locale
@@ -72,8 +79,9 @@ fun HourlyDaySchedule(
     onNextDay: () -> Unit,
     onCreateAt: (Long) -> Unit,
     onEdit: (CalendarDayItem) -> Unit,
+    onMove: (CalendarDayItem, Long, Long) -> Unit = { _, _, _ -> },
 ) {
-    BackHandler(onBack = onBack)
+    BackHandler(enabled = LocalHomeBackEnabled.current, onBack = onBack)
     val context = LocalContext.current
     val density = LocalDensity.current
     val hourHeightPx = with(density) { HourHeight.toPx() }
@@ -140,6 +148,8 @@ fun HourlyDaySchedule(
         },
         floatingActionButton = {
             FloatingActionButton(
+                // lift above the bottom navigation bar that overlaps this screen
+                modifier = Modifier.navigationBarsPadding().padding(bottom = 72.dp),
                 onClick = {
                     val hour = if (isToday) {
                         Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -182,7 +192,9 @@ fun HourlyDaySchedule(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(scroll),
+                    .verticalScroll(scroll)
+                    // Extra room at the end so 22–24 h can be scrolled above the bottom navigation bar
+                    .padding(bottom = 140.dp),
             ) {
                 val totalHeight = HourHeight * 24
                 Box(
@@ -201,22 +213,38 @@ fun HourlyDaySchedule(
                         }
                     }
 
-                    Box(
+                    androidx.compose.foundation.layout.BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(start = GutterWidth),
                     ) {
-                        timed.forEach { item ->
+                        // Overlapping events share the width and are drawn side by side
+                        val placed = layoutOverlaps(
+                            items = timed.filter { clampedRange(it, dayStartMillis) != null },
+                            startOf = { clampedRange(it, dayStartMillis)!!.first },
+                            endOf = { clampedRange(it, dayStartMillis)!!.second },
+                        )
+                        val totalWidth = maxWidth - 8.dp
+                        placed.forEach { p ->
                             val layout = timedEventLayout(
-                                item = item,
+                                item = p.item,
                                 dayStart = dayStartMillis,
                                 hourHeight = HourHeight,
                             ) ?: return@forEach
+                            val columnWidth = totalWidth / p.columns
                             TimedEventBlock(
-                                item = item,
+                                item = p.item,
                                 top = layout.top,
                                 height = layout.height,
-                                onClick = { onEdit(item) },
+                                xOffset = columnWidth * p.column,
+                                width = columnWidth - if (p.columns > 1) 2.dp else 0.dp,
+                                onClick = { onEdit(p.item) },
+                                movable = p.item.isMovable(),
+                                hourHeightPx = hourHeightPx,
+                                onDrop = { m -> moveItem(p.item, m, 0, onMove) },
+                                showTopHandle = p.item.showsStartOn(dayStartMillis),
+                                showBottomHandle = p.item.showsEndOn(dayStartMillis),
+                                onResize = { sm, em -> resizeItem(p.item, sm, em, onMove) },
                             )
                         }
 
@@ -278,9 +306,24 @@ private fun TimedEventBlock(
     item: CalendarDayItem,
     top: Dp,
     height: Dp,
+    xOffset: Dp,
+    width: Dp,
     onClick: () -> Unit,
+    movable: Boolean = false,
+    hourHeightPx: Float = 0f,
+    onDrop: (minutes: Int) -> Unit = {},
+    showTopHandle: Boolean = false,
+    showBottomHandle: Boolean = false,
+    onResize: (startMinutes: Int, endMinutes: Int) -> Unit = { _, _ -> },
 ) {
-    val color = collectionColorOrDefault(item.collection?.colorArgb)
+    var dragging by remember { mutableStateOf(false) }
+    val resize = remember { ResizeState() }
+    val density = LocalDensity.current
+    val topShift = with(density) { resize.topPx.toDp() }
+    val bottomShift = with(density) { resize.bottomPx.toDp() }
+    val shownTop = top + topShift
+    val shownHeight = (height + bottomShift - topShift).coerceAtLeast(16.dp)
+    val color = collectionColorOrDefault(item.collection?.colorArgb, TypeColors.event)
     val context = LocalContext.current
     val start = item.event.dtStartMillis
     val end = item.event.dtEndMillis
@@ -292,43 +335,74 @@ private fun TimedEventBlock(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(end = 8.dp)
-            .offset(y = top)
-            .height(height)
+            .offset(x = xOffset, y = shownTop)
+            .width(width)
+            .height(shownHeight)
+            .zIndex(if (dragging) 1f else 0f)
+            .dragToMove(
+                enabled = movable,
+                hourHeightPx = hourHeightPx,
+                dayWidthPx = 0f,
+                onDragging = { dragging = it },
+                onDrop = { m, _ -> onDrop(m) },
+            )
             .clip(RoundedCornerShape(12.dp)),
         color = color.copy(alpha = 0.22f),
         shape = RoundedCornerShape(12.dp),
     ) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            Box(
-                modifier = Modifier
-                    .width(5.dp)
-                    .fillMaxHeight()
-                    .background(color),
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    item.event.summary,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurface,
+        Box(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .width(5.dp)
+                        .fillMaxHeight()
+                        .background(color),
                 )
-                if (timeLabel != null && height >= 28.dp) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
                     Text(
-                        timeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
+                        item.event.summary,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
+                    val withText = app.taskdav.domain.AttendeeFormat.withLine(LocalContext.current, item.event.attendees)
+                    if (withText != null && shownHeight >= 44.dp) {
+                        Text(
+                            withText,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                        )
+                    }
+                    if (timeLabel != null && shownHeight >= 28.dp) {
+                        Text(
+                            timeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        )
+                    }
                 }
+            }
+            if (movable) {
+                ResizeHandles(
+                    state = resize,
+                    height = shownHeight,
+                    showTop = showTopHandle,
+                    showBottom = showBottomHandle,
+                    color = color,
+                    dotSize = 10.dp,
+                    hourHeightPx = hourHeightPx,
+                    onResize = onResize,
+                )
             }
         }
     }
@@ -336,7 +410,7 @@ private fun TimedEventBlock(
 
 @Composable
 private fun AllDayEventChip(item: CalendarDayItem, onClick: () -> Unit) {
-    val color = collectionColorOrDefault(item.collection?.colorArgb)
+    val color = collectionColorOrDefault(item.collection?.colorArgb, TypeColors.event)
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(8.dp),

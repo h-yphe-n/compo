@@ -99,4 +99,7 @@ data class TaskEditorState(
     val linkedEventUid: String? = null,
     val linkedEvent: EventEntity? = null,
     val isCategory: Boolean = false,
+    val reminderMinutes: Int? = null,
+    val reminderSound: Boolean = false,
+    val rrule: String? = null,
 )
